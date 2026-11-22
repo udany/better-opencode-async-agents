@@ -1,4 +1,7 @@
-import { type ToolDefinition, tool } from "@opencode-ai/plugin";
+import { z } from "zod";
+import { defineTool, type V2ToolDefinition } from "./v2";
+
+const tool = { schema: z };
 import { formatDuration, formatModel, getStatusIcon, uniqueShortId } from "../helpers";
 import {
   ERROR_MESSAGES,
@@ -14,8 +17,9 @@ import type { BackgroundTask } from "../types";
 export function createBackgroundList(manager: {
   getAllTasks(): BackgroundTask[];
   getTasksForParent(parentSessionID: string): Promise<BackgroundTask[]>;
-}): ToolDefinition {
-  return tool({
+}): V2ToolDefinition {
+  return defineTool({
+    name: "bgagent_list",
     description: TOOL_DESCRIPTIONS.backgroundList,
     args: {
       status: tool.schema.string().optional().describe("Filter by status"),

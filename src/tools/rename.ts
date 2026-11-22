@@ -1,4 +1,7 @@
-import { type ToolDefinition, tool } from "@opencode-ai/plugin";
+import { z } from "zod";
+import { defineTool, type V2ToolDefinition } from "./v2";
+
+const tool = { schema: z };
 import { shortId } from "../helpers";
 import { ERROR_MESSAGES, SUCCESS_MESSAGES, TOOL_DESCRIPTIONS } from "../prompts";
 import type { BackgroundTask } from "../types";
@@ -11,8 +14,9 @@ export function createBackgroundRename(manager: {
   resolveTaskIdWithFallback(id: string): Promise<string | null>;
   getTaskWithFallback(id: string): Promise<BackgroundTask | undefined>;
   renameSession(sessionID: string, title: string): Promise<void>;
-}): ToolDefinition {
-  return tool({
+}): V2ToolDefinition {
+  return defineTool({
+    name: "bgagent_rename",
     description: TOOL_DESCRIPTIONS.backgroundRename,
     args: {
       title: tool.schema.string(),

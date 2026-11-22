@@ -1,43 +1,47 @@
-import { lastAssistantMessageWasAborted, setTaskStatus } from "../helpers";
-import type { BackgroundTask } from "../types";
+import { lastMessageOutcome, setTaskStatus } from "../helpers";
+import type { BackgroundTask, OpencodeClient, TaskMessage } from "../types";
 import { captureTaskResult, captureTaskResultFromMessages } from "./task-lifecycle";
 
 // =============================================================================
 // Event Handling Functions
 // =============================================================================
 
+type PluginEvent = {
+  type: string;
+  data?: Record<string, unknown>;
+};
+
 /**
  * Starts the event subscription to listen for session events.
- * Automatically reconnects on errors or stream closure.
+ * V2 exposes the public event stream as an async iterable; the returned
+ * function aborts the subscription when the plugin unloads.
  */
-export async function startEventSubscription(
-  client: {
-    event: {
-      subscribe: () => Promise<{
-        stream: AsyncIterable<{ type: string; properties?: Record<string, unknown> }>;
-      }>;
-    };
-  },
-  handleEvent: (event: {
-    type: string;
-    properties?: Record<string, unknown>;
-  }) => void | Promise<void>
-): Promise<void> {
-  try {
-    const subscription = await client.event.subscribe();
-    // Process events in background
-    (async () => {
-      for await (const event of subscription.stream) {
-        await handleEvent(event);
+export function startEventSubscription(
+  ctx: OpencodeClient,
+  handleEvent: (event: PluginEvent) => void | Promise<void>
+): () => void {
+  const controller = new AbortController();
+
+  const run = async (): Promise<void> => {
+    while (!controller.signal.aborted) {
+      try {
+        for await (const event of ctx.event.subscribe({
+          signal: controller.signal,
+          types: ["session.idle", "session.deleted"],
+        })) {
+          await handleEvent(event as unknown as PluginEvent);
+        }
+      } catch {
+        // Stream ended or failed; retry below unless the plugin unloaded.
       }
-    })().catch(() => {
-      // Stream ended, try to reconnect
-      setTimeout(() => startEventSubscription(client, handleEvent), 1000);
-    });
-  } catch {
-    // Failed to subscribe, retry
-    setTimeout(() => startEventSubscription(client, handleEvent), 1000);
-  }
+
+      if (controller.signal.aborted) return;
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+    }
+  };
+
+  void run();
+  return () => controller.abort();
 }
 
 /**
@@ -45,10 +49,7 @@ export async function startEventSubscription(
  * Primary completion detection mechanism via session.idle events.
  */
 export async function handleEvent(
-  event: {
-    type: string;
-    properties?: Record<string, unknown>;
-  },
+  event: PluginEvent,
   callbacks: {
     clearAllTasks: () => void;
     getTasksArray: () => BackgroundTask[];
@@ -58,44 +59,31 @@ export async function handleEvent(
       eventType: "task.completed" | "task.error" | "task.cancelled",
       task: BackgroundTask
     ) => void;
-    getTaskMessages?: (sessionID: string) => Promise<
-      Array<{
-        info?: {
-          role?: string;
-          error?: { name?: string };
-          time?: { created?: number; completed?: number };
-        };
-        parts?: Array<{ type?: string; text?: string }>;
-      }>
-    >;
+    getTaskMessages?: (sessionID: string) => Promise<TaskMessage[]>;
   }
 ): Promise<void> {
   const { clearAllTasks, getTasksArray, notifyParentSession, persistTask, emitTaskEvent, getTaskMessages } =
     callbacks;
-  const props = event.properties;
+  const data = event.data ?? {};
 
-  // NOTE: task bookkeeping is deliberately NOT tied to TUI key commands
-  // (session.new / session.switch / session.select / prompt.clear / session.interrupt).
-  // Those fire when the user looks at or leaves a conversation, and clearing on them
-  // aborted every background task and then dropped it from memory, so `bgagent_list`
-  // showed nothing even though the task's session still existed. A task whose session
-  // is aborted is handled below by `session.error`; orphan cleanup belongs to the poll
-  // loop (parent session gone) and to `session.deleted`.
+  // NOTE: task bookkeeping is deliberately NOT tied to TUI key commands.
+  // Those fire when the user looks at or leaves a conversation, and clearing on
+  // them aborted every background task and then dropped it from memory.
 
   // Clear if parent session is deleted
   if (event.type === "session.deleted") {
-    const info = props?.info as { id?: string } | undefined;
-    if (!info?.id) return;
+    const sessionID = data.sessionID as string | undefined;
+    if (!sessionID) return;
 
     // Check if this is a parent session being deleted
-    const affectedTasks = getTasksArray().filter((t) => t.parentSessionID === info.id);
+    const affectedTasks = getTasksArray().filter((t) => t.parentSessionID === sessionID);
     if (affectedTasks.length > 0) {
       clearAllTasks();
       return;
     }
 
     // Also handle if it's a background task's session
-    const task = getTasksArray().find((t) => t.sessionID === info.id);
+    const task = getTasksArray().find((t) => t.sessionID === sessionID);
     if (!task) return;
 
     if (task.status === "running") {
@@ -108,31 +96,8 @@ export async function handleEvent(
     return;
   }
 
-  // A manually interrupted run (ESC / session.abort) emits `session.error` with
-  // MessageAbortedError. It is a cancellation, not a completion — record the reason so
-  // the notification tells the parent it was stopped instead of "finished".
-  if (event.type === "session.error") {
-    const sessionID = props?.sessionID as string | undefined;
-    if (!sessionID) return;
-
-    const task = getTasksArray().find((t) => t.sessionID === sessionID);
-    if (!task) return;
-    if (task.status !== "running" && task.status !== "resumed") return;
-
-    const error = props?.error as { name?: string } | undefined;
-    if (error?.name !== "MessageAbortedError") return;
-
-    setTaskStatus(task, "cancelled", {
-      error: "stopped manually",
-      persistFn: persistTask,
-      emitFn: emitTaskEvent,
-    });
-    notifyParentSession(task);
-    return;
-  }
-
   if (event.type === "session.idle") {
-    const sessionID = props?.sessionID as string | undefined;
+    const sessionID = data.sessionID as string | undefined;
     if (!sessionID) return;
 
     const task = getTasksArray().find((t) => t.sessionID === sessionID);
@@ -143,18 +108,18 @@ export async function handleEvent(
     if (task.kind === "interactive") return;
 
     // Complete running and resumed tasks on idle. Resumed tasks are deliberately
-    // NOT completed by the poll loop (its "missing status + existing assistant
-    // message" fallback would false-complete them), so the idle event is their
-    // completion signal.
+    // NOT completed by the poll loop, so the idle event is their completion signal.
     if (task.status !== "running" && task.status !== "resumed") return;
 
-    // An abort also ends in `session.idle`. Check the messages first: the aborted
-    // assistant message carries MessageAbortedError, and event order is not guaranteed
-    // (idle may arrive before session.error).
+    // The idle message records how the run ended: succeeded, failed or
+    // interrupted. Read it before deciding, because an interrupted run also
+    // produces a plain session.idle event.
     if (getTaskMessages) {
       try {
         const messages = await getTaskMessages(task.sessionID);
-        if (lastAssistantMessageWasAborted(messages)) {
+        const outcome = lastMessageOutcome(messages);
+
+        if (outcome === "interrupted") {
           setTaskStatus(task, "cancelled", {
             error: "stopped manually",
             persistFn: persistTask,
@@ -163,6 +128,18 @@ export async function handleEvent(
           notifyParentSession(task);
           return;
         }
+
+        if (outcome === "failed") {
+          const idle = [...messages].reverse().find((message) => message.type === "idle");
+          setTaskStatus(task, "error", {
+            error: idle?.error?.message ?? "The task failed.",
+            persistFn: persistTask,
+            emitFn: emitTaskEvent,
+          });
+          notifyParentSession(task);
+          return;
+        }
+
         // Capture the result from these messages so we do not fetch them twice.
         captureTaskResultFromMessages(task, messages);
       } catch {
@@ -170,6 +147,7 @@ export async function handleEvent(
         await captureTaskResult(task, getTaskMessages);
       }
     }
+
     setTaskStatus(task, "completed", { persistFn: persistTask, emitFn: emitTaskEvent });
     // Trigger notification immediately on event-based completion
     notifyParentSession(task);

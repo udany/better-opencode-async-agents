@@ -1,5 +1,5 @@
 import { FORMAT_TEMPLATES, PLACEHOLDER_TEXT, STATUS_NOTES } from "./prompts";
-import type { BackgroundTask, BackgroundTaskStatus, ModelRef } from "./types";
+import type { BackgroundTask, BackgroundTaskStatus, ModelRef, TaskMessage } from "./types";
 
 // =============================================================================
 // Helper Functions
@@ -190,31 +190,29 @@ export function formatTaskStatus(task: BackgroundTask): string {
   );
 }
 
-// Interface for getTaskMessages return type
-interface TaskMessage {
-  info?: {
-    role?: string;
-    error?: { name?: string };
-    time?: { created?: number; completed?: number };
-  };
-  parts?: Array<{ type?: string; text?: string }>;
+/**
+ * The outcome recorded on the newest `idle` message, when the session has one.
+ *
+ * V2 writes an `idle` message after a run ends, with `outcome` set to
+ * "succeeded", "failed" or "interrupted". This replaces V1's
+ * `MessageAbortedError` inspection: an interrupted run is an idle message with
+ * outcome "interrupted", not an assistant message with an error part.
+ */
+export function lastMessageOutcome(
+  messages: TaskMessage[]
+): "succeeded" | "failed" | "interrupted" | undefined {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const message = messages[i];
+    if (message?.type === "idle") return message.outcome;
+  }
+  return undefined;
 }
 
 /**
- * True when the newest assistant message carries OpenCode's "MessageAbortedError".
- *
- * That error is what OpenCode writes into the message record when a run is
- * interrupted (ESC / session.abort), and the TUI itself reads it as "cancelled".
- * The plugin must read the same field, because the abort also produces a plain
- * `session.idle` event: without this check the task would be reported as completed.
+ * True when the newest run end says the run was interrupted.
  */
 export function lastAssistantMessageWasAborted(messages: TaskMessage[]): boolean {
-  for (let i = messages.length - 1; i >= 0; i--) {
-    const message = messages[i];
-    if (message?.info?.role !== "assistant") continue;
-    return message.info.error?.name === "MessageAbortedError";
-  }
-  return false;
+  return lastMessageOutcome(messages) === "interrupted";
 }
 
 /**
@@ -226,11 +224,11 @@ export function lastAssistantMessageWasAborted(messages: TaskMessage[]): boolean
  * Scan backwards for the newest assistant message that actually contains text.
  */
 export function extractFinalAssistantText(messages: TaskMessage[]): string {
-  const assistantMessages = messages.filter((m) => m.info?.role === "assistant");
+  const assistantMessages = messages.filter((m) => m.type === "assistant");
   for (let i = assistantMessages.length - 1; i >= 0; i--) {
-    const text = (assistantMessages[i]?.parts ?? [])
-      .filter((p) => p.type === "text")
-      .map((p) => p.text ?? "")
+    const text = (assistantMessages[i]?.content ?? [])
+      .filter((part) => part.type === "text")
+      .map((part) => part.text ?? "")
       .filter((part) => part.length > 0)
       .join("\n");
     if (text) return text;
@@ -270,7 +268,7 @@ export async function formatTaskResult(
       );
     }
 
-    const assistantMessages = messages.filter((m) => m.info?.role === "assistant");
+    const assistantMessages = messages.filter((m) => m.type === "assistant");
 
     if (assistantMessages.length === 0) {
       return FORMAT_TEMPLATES.taskResult(

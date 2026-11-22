@@ -1,4 +1,7 @@
-import { type ToolDefinition, tool } from "@opencode-ai/plugin";
+import { z } from "zod";
+import { defineTool, type V2ToolDefinition } from "./v2";
+
+const tool = { schema: z };
 import { parseModelRef, shortId } from "../helpers";
 import { ERROR_MESSAGES, SUCCESS_MESSAGES, TOOL_DESCRIPTIONS } from "../prompts";
 import type { BackgroundTask, ModelRef } from "../types";
@@ -11,8 +14,9 @@ export function createBackgroundSteer(manager: {
   resolveTaskIdWithFallback(id: string): Promise<string | null>;
   getTaskWithFallback(id: string): Promise<BackgroundTask | undefined>;
   steerTask(task: BackgroundTask, message: string, model?: ModelRef): Promise<void>;
-}): ToolDefinition {
-  return tool({
+}): V2ToolDefinition {
+  return defineTool({
+    name: "bgagent_steer",
     description: TOOL_DESCRIPTIONS.backgroundSteer,
     args: {
       task_id: tool.schema.string(),

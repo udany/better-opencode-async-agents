@@ -1,5 +1,5 @@
-import type { PluginInput } from "@opencode-ai/plugin";
-import { setTaskStatus, shortId } from "../helpers";
+import type { Plugin } from "@opencode/plugin";
+import { lastMessageOutcome, setTaskStatus, shortId } from "../helpers";
 import { ERROR_MESSAGES, SUCCESS_MESSAGES } from "../prompts";
 import { getPersistedTask, loadTasks, saveTask } from "../storage";
 import type {
@@ -11,11 +11,12 @@ import type {
   OpencodeClient,
   PersistedTask,
   SessionPermission,
+  TaskMessage,
   TaskProgress,
 } from "../types";
 import { handleEvent, startEventSubscription } from "./events";
 import { filterMessages } from "./messages";
-import { notifyParentSession, resetNotificationState, showProgressToast } from "./notifications";
+import { notifyParentSession, resetNotificationState } from "./notifications";
 import { pollRunningTasks, startPolling, stopPolling, updateTaskProgress } from "./polling";
 import {
   cancelTask,
@@ -75,20 +76,29 @@ function reconstructTask(sessionID: string, persisted: PersistedTask): Backgroun
  * that are imported and used by the main class. Private state remains in class instance.
  */
 export class BackgroundManager {
-  private client: OpencodeClient;
+  private ctx: OpencodeClient;
   private directory: string;
   private pollingInterval?: Timer;
+  private eventAbort?: () => void;
   private currentBatchId: string | null = null;
   private tasks: Map<string, BackgroundTask> = new Map();
   private originalParentSessionID: string | null = null;
   private taskEventListeners: TaskEventCallback[] = [];
 
-  constructor(ctx: PluginInput) {
-    this.client = ctx.client;
-    this.directory = ctx.directory;
+  constructor(ctx: Plugin.Context) {
+    this.ctx = ctx;
+    this.directory = ctx.location.directory;
     this.startEventSubscription();
     // Load persisted tasks asynchronously (fire and forget on startup)
     this.loadPersistedTasks();
+  }
+
+  /**
+   * Stops the event stream and polling. Called when the plugin unloads.
+   */
+  dispose(): void {
+    this.eventAbort?.();
+    this.stopPolling();
   }
 
   /**
@@ -144,7 +154,7 @@ export class BackgroundManager {
     const task = await launchTask(
       input,
       this.tasks,
-      this.client,
+      this.ctx,
       () => this.getOrCreateBatchId(),
       (sessionID) => {
         this.originalParentSessionID = sessionID;
@@ -195,7 +205,7 @@ export class BackgroundManager {
 
   async cancelTask(taskId: string): Promise<void> {
     const task = this.tasks.get(taskId);
-    await cancelTask(taskId, this.tasks, this.client);
+    await cancelTask(taskId, this.tasks, this.ctx);
     // Emit cancelled event if task was found and cancelled
     if (task) {
       // The cancelled state must outlive this process: without persisting it, a task
@@ -211,7 +221,7 @@ export class BackgroundManager {
    * Does NOT delete from disk - tasks remain resumable.
    */
   clearAllTasks(): void {
-    clearAllTasks(this.tasks, this.client, () => this.stopPolling());
+    clearAllTasks(this.tasks, this.ctx, () => this.stopPolling());
     this.originalParentSessionID = null;
     // Note: Does NOT delete from disk per design doc
   }
@@ -415,14 +425,21 @@ export class BackgroundManager {
       if (!last) {
         task.status = "cancelled";
         task.error = "The run produced no output and did not survive the restart.";
-      } else if (last.info?.role === "user") {
+      } else if (last.type === "user") {
         return;
-      } else if (last.info?.role !== "assistant") {
-        return;
-      } else if (last.info.error?.name === "MessageAbortedError") {
-        task.status = "cancelled";
-        task.error = "stopped manually";
-      } else if (last.info.time?.completed) {
+      } else if (last.type === "idle") {
+        const outcome = lastMessageOutcome(messages);
+        if (outcome === "interrupted") {
+          task.status = "cancelled";
+          task.error = "stopped manually";
+        } else if (outcome === "failed") {
+          task.status = "error";
+          task.error = last.error?.message ?? "The task failed.";
+        } else {
+          task.status = "completed";
+          captureTaskResultFromMessages(task, messages);
+        }
+      } else if (last.type === "assistant" && typeof last.time?.completed === "number") {
         task.status = "completed";
         captureTaskResultFromMessages(task, messages);
       } else {
@@ -451,17 +468,8 @@ export class BackgroundManager {
     return Array.from(this.tasks.keys());
   }
 
-  async getTaskMessages(sessionID: string): Promise<
-    Array<{
-      info?: {
-        role?: string;
-        error?: { name?: string };
-        time?: { created?: number; completed?: number };
-      };
-      parts?: Array<{ type?: string; text?: string }>;
-    }>
-  > {
-    return getTaskMessages(sessionID, this.client);
+  async getTaskMessages(sessionID: string): Promise<TaskMessage[]> {
+    return getTaskMessages(sessionID, this.ctx);
   }
 
   async getFilteredMessages(sessionID: string, filter: MessageFilter): Promise<FilteredMessage[]> {
@@ -476,7 +484,7 @@ export class BackgroundManager {
     const previousStatus = task.status;
     const updatedTask = await checkAndUpdateTaskStatus(
       task,
-      this.client,
+      this.ctx,
       (t) => this.notifyParentSession(t),
       skipNotification,
       (sessionID) => this.getTaskMessages(sessionID),
@@ -492,7 +500,7 @@ export class BackgroundManager {
   }
 
   async checkSessionExists(sessionID: string): Promise<boolean> {
-    return checkSessionExists(sessionID, this.client);
+    return checkSessionExists(sessionID, this.ctx);
   }
 
   /**
@@ -501,7 +509,7 @@ export class BackgroundManager {
    * Returns null when the session (or its permissions) cannot be read.
    */
   async getTaskPermissions(sessionID: string): Promise<SessionPermission[] | null> {
-    return getSessionPermissions(sessionID, this.client);
+    return getSessionPermissions(sessionID, this.ctx);
   }
 
   /**
@@ -574,18 +582,24 @@ export class BackgroundManager {
     // session.idle/poll path — resume never waits synchronously and never
     // invents a timeout (which previously produced spurious "failed" notices).
     // When `model` is given, this turn (and subsequent ones) runs on it.
-    this.client.session
-      .promptAsync({
-        path: { id: task.sessionID },
-        body: {
-          agent: task.agent,
-          ...(model ? { model } : {}),
-          parts: [{ type: "text", text: message }],
-        },
-      })
-      .catch(() => {
+    void (async () => {
+      try {
+        if (model) {
+          task.model = model;
+          await this.ctx.session.switchModel({
+            sessionID: task.sessionID,
+            model: { providerID: model.providerID, id: model.modelID },
+          });
+        }
+        await this.ctx.session.prompt({
+          sessionID: task.sessionID,
+          text: message,
+          delivery: "steer",
+        });
+      } catch {
         // Ignore — the task's idle/error detection handles the outcome.
-      });
+      }
+    })();
   }
 
   // ===========================================================================
@@ -599,14 +613,17 @@ export class BackgroundManager {
    */
   async steerTask(task: BackgroundTask, message: string, model?: ModelRef): Promise<void> {
     resetNotificationState(task.sessionID);
-    if (model) task.model = model;
-    await this.client.session.promptAsync({
-      path: { id: task.sessionID },
-      body: {
-        agent: task.agent,
-        ...(model ? { model } : {}),
-        parts: [{ type: "text", text: message }],
-      },
+    if (model) {
+      task.model = model;
+      await this.ctx.session.switchModel({
+        sessionID: task.sessionID,
+        model: { providerID: model.providerID, id: model.modelID },
+      });
+    }
+    await this.ctx.session.prompt({
+      sessionID: task.sessionID,
+      text: message,
+      delivery: "steer",
     });
   }
 
@@ -620,17 +637,10 @@ export class BackgroundManager {
     if (!task || !task.parentSessionID) {
       return ERROR_MESSAGES.reportNoParent;
     }
-    await this.client.session.promptAsync({
-      path: { id: task.parentSessionID },
-      body: {
-        agent: task.parentAgent,
-        parts: [
-          {
-            type: "text",
-            text: `[Background agent report | agent: ${task.agent} | task: ${task.description}]\n${message}`,
-          },
-        ],
-      },
+    await this.ctx.session.prompt({
+      sessionID: task.parentSessionID,
+      text: `[Background agent report | agent: ${task.agent} | task: ${task.description}]\n${message}`,
+      delivery: "queue",
     });
     return SUCCESS_MESSAGES.reportSent(task.parentSessionID.slice(0, 8));
   }
@@ -641,7 +651,7 @@ export class BackgroundManager {
    * orchestrator renames a task session, or an agent renames its own session.
    */
   async renameSession(sessionID: string, title: string): Promise<void> {
-    await this.client.session.update({ path: { id: sessionID }, body: { title } });
+    await this.ctx.session.update({ sessionID, title });
     const task = this.tasks.get(sessionID);
     if (task) {
       task.description = title;
@@ -661,9 +671,10 @@ export class BackgroundManager {
     }
     if (message) {
       try {
-        await this.client.session.promptAsync({
-          path: { id: task.parentSessionID },
-          body: { agent: task.parentAgent, parts: [{ type: "text", text: message }] },
+        await this.ctx.session.prompt({
+          sessionID: task.parentSessionID,
+          text: message,
+          delivery: "queue",
         });
       } catch {
         // Best-effort handoff message.
@@ -706,23 +717,18 @@ export class BackgroundManager {
 
   private async pollRunningTasks(): Promise<void> {
     await pollRunningTasks(
-      this.client,
+      this.ctx,
       this.tasks,
       this.originalParentSessionID,
       (task) => this.updateTaskProgressWithEvent(task),
       (task) => this.notifyParentSession(task),
       () => this.clearAllTasks(),
       () => this.stopPolling(),
-      (tasks) => this.showProgressToast(tasks),
       () => this.getAllTasks(),
       (sessionID) => this.getTaskMessages(sessionID),
       (task) => void this.persistTask(task),
       (eventType, task) => this.emitTaskEvent(eventType, task)
     );
-  }
-
-  private showProgressToast(tasks: BackgroundTask[]): void {
-    showProgressToast(tasks, this.client, () => this.getAllTasks());
   }
 
   /**
@@ -732,7 +738,7 @@ export class BackgroundManager {
     const previousToolCalls = task.progress?.toolCalls ?? 0;
     const previousPhase = task.progress?.phase;
     const previousTextCharCount = task.progress?.textCharCount ?? 0;
-    await updateTaskProgress(task, this.client);
+    await updateTaskProgress(task, this.ctx);
     const currentToolCalls = task.progress?.toolCalls ?? 0;
     const currentPhase = task.progress?.phase;
     const currentTextCharCount = task.progress?.textCharCount ?? 0;
@@ -748,11 +754,11 @@ export class BackgroundManager {
   }
 
   private notifyParentSession(task: BackgroundTask): void {
-    notifyParentSession(task, this.client, this.directory, () => this.getAllTasks());
+    notifyParentSession(task, this.ctx, this.directory, () => this.getAllTasks());
   }
 
   private startEventSubscription(): void {
-    startEventSubscription(this.client, (event) =>
+    this.eventAbort = startEventSubscription(this.ctx, (event) =>
       handleEvent(event, {
         clearAllTasks: () => this.clearAllTasks(),
         getTasksArray: () => this.getAllTasks(),

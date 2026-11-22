@@ -1,13 +1,36 @@
-import type { FilteredMessage, MessageFilter } from "../types";
+import type { FilteredMessage, MessageFilter, TaskMessage } from "../types";
 
-export function assignMessageIds(messages: any[]): any[] {
+type AssistantPart = NonNullable<TaskMessage["content"]>[number];
+
+function textOf(message: TaskMessage): string {
+  if (typeof message.text === "string") return message.text;
+  return "";
+}
+
+function partText(parts: AssistantPart[] | undefined): string {
+  return (parts ?? [])
+    .filter((part) => part.type === "text")
+    .map((part) => part.text ?? "")
+    .filter((text) => text.length > 0)
+    .join("\n");
+}
+
+function partThinking(parts: AssistantPart[] | undefined): AssistantPart[] {
+  return (parts ?? []).filter((part) => part.type === "reasoning");
+}
+
+function partTools(parts: AssistantPart[] | undefined): AssistantPart[] {
+  return (parts ?? []).filter((part) => part.type === "tool");
+}
+
+export function assignMessageIds(messages: TaskMessage[]): TaskMessage[] {
   return messages.map((message, index) => ({
     ...message,
     id: message?.id ?? `msg_${index}`,
   }));
 }
 
-export function filterMessages(messages: any[], filter: MessageFilter): FilteredMessage[] {
+export function filterMessages(messages: TaskMessage[], filter: MessageFilter): FilteredMessage[] {
   const includeThinking = filter.includeThinking === true;
   const includeToolResults = filter.includeToolResults === true;
 
@@ -22,66 +45,35 @@ export function filterMessages(messages: any[], filter: MessageFilter): Filtered
   const filtered: FilteredMessage[] = [];
 
   for (const message of sliced) {
-    const parts = Array.isArray(message?.parts) ? message.parts : [];
-    const visibleParts = parts.filter((part: any) => {
-      const partType = part?.type ?? "text";
-      if (partType === "thinking" && !includeThinking) {
-        return false;
-      }
-      if (partType === "tool_result" && !includeToolResults) {
-        return false;
-      }
-      return true;
-    });
+    if (message.type === "idle" || message.type === "compaction") continue;
 
-    if (visibleParts.length === 0) {
-      continue;
-    }
+    const isAssistant = message.type === "assistant";
+    const tools = isAssistant ? partTools(message.content) : [];
+    const thinking = isAssistant && includeThinking ? partThinking(message.content) : [];
 
-    const textParts: string[] = [];
-    const thinkingParts: string[] = [];
-    const toolCalls: any[] = [];
+    const text = isAssistant ? partText(message.content) : textOf(message);
+    const thinkingText = thinking
+      .map((part) => part.text ?? "")
+      .filter((part) => part.length > 0)
+      .join("\n");
 
-    for (const part of visibleParts) {
-      const partType = part?.type ?? "text";
-      const rawText = typeof part?.text === "string" ? part.text : "";
+    if (!text && !thinkingText && tools.length === 0) continue;
 
-      if (partType === "text") {
-        textParts.push(rawText);
-      }
-
-      if (partType === "thinking") {
-        const thought =
-          typeof filter.thinkingMaxChars === "number"
-            ? rawText.slice(0, Math.max(0, filter.thinkingMaxChars))
-            : rawText;
-        thinkingParts.push(thought);
-      }
-
-      if (partType === "tool_use") {
-        toolCalls.push(part);
-      }
-    }
-
-    let content = textParts.join("\n");
-    if (!content && thinkingParts.length > 0) {
-      content = thinkingParts.join("\n");
-    }
-    if (!content) {
-      content = visibleParts
-        .map((part: any) => (typeof part?.text === "string" ? part.text : ""))
-        .filter((text: string) => text.length > 0)
-        .join("\n");
-    }
+    const visibleTools = includeToolResults
+      ? tools
+      : tools.map((part) => ({ type: part.type, name: part.name }));
 
     filtered.push({
-      id: message.id,
-      role: message?.info?.role ?? "assistant",
-      type: visibleParts[0]?.type ?? "text",
-      content,
-      thinking: thinkingParts.length > 0 ? thinkingParts.join("\n") : undefined,
-      toolCalls: toolCalls.length > 0 ? toolCalls : undefined,
-      timestamp: typeof message?.timestamp === "string" ? message.timestamp : undefined,
+      id: message.id ?? "message",
+      role: isAssistant ? "assistant" : message.type ?? "user",
+      type: message.type ?? "text",
+      content: text || thinkingText,
+      thinking: thinkingText || undefined,
+      toolCalls: visibleTools.length > 0 ? visibleTools : undefined,
+      timestamp:
+        typeof message.time?.created === "number"
+          ? new Date(message.time.created).toISOString()
+          : undefined,
     });
   }
 

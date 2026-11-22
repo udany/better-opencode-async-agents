@@ -18,6 +18,7 @@ import {
   FORK_TIER2_LIMIT,
   FORK_TIER3_LIMIT,
 } from "../constants";
+import type { TaskMessage } from "../types";
 
 // =============================================================================
 // Exported Interfaces
@@ -207,6 +208,62 @@ function resolveToolName(
 // =============================================================================
 // Exported Functions
 // =============================================================================
+
+/**
+ * Converts V2 session messages into the intermediate shape the fork pipeline
+ * was written for: text parts, tool calls, and separate tool results.
+ */
+export function toForkMessages(messages: TaskMessage[]): SessionMessage[] {
+  const converted: SessionMessage[] = [];
+
+  for (const message of messages) {
+    if (message.type === "compaction") {
+      converted.push({ info: { role: "system" }, parts: [{ type: "compaction" }] });
+      continue;
+    }
+
+    if (message.type === "assistant") {
+      const parts: NonNullable<SessionMessage["parts"]> = [];
+      for (const part of message.content ?? []) {
+        if (part.type === "text" && part.text) {
+          parts.push({ type: "text", text: part.text });
+        } else if (part.type === "reasoning" && part.text) {
+          parts.push({ type: "thinking", text: part.text });
+        } else if (part.type === "tool") {
+          const input = part.state?.input;
+          parts.push({
+            type: "tool",
+            tool: part.name,
+            state: { input },
+          });
+          const content = part.state?.content;
+          const resultText = Array.isArray(content)
+            ? content
+                .map((entry) => (entry?.type === "text" ? (entry.text ?? "") : ""))
+                .filter((text) => text.length > 0)
+                .join("\n")
+            : typeof content === "string"
+              ? content
+              : "";
+          if (resultText) {
+            parts.push({ type: "tool_result", text: resultText, tool: part.name });
+          }
+        }
+      }
+      converted.push({ info: { role: "assistant" }, parts });
+      continue;
+    }
+
+    if (typeof message.text === "string") {
+      converted.push({
+        info: { role: message.type === "user" ? "user" : "system" },
+        parts: [{ type: "text", text: message.text }],
+      });
+    }
+  }
+
+  return converted;
+}
 
 /**
  * Processes messages for fork context using a 3-stage pipeline:

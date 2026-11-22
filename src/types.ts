@@ -1,4 +1,4 @@
-import type { PluginInput } from "@opencode-ai/plugin";
+import type { Plugin } from "@opencode/plugin";
 
 // =============================================================================
 // Types
@@ -157,4 +157,29 @@ export interface LaunchInput {
   parentAgent: string;
 }
 
-export type OpencodeClient = PluginInput["client"];
+export type OpencodeClient = Plugin.Context;
+
+/**
+ * A message as returned by `ctx.session.context`, narrowed to the fields this
+ * plugin reads. V2 messages are a flat discriminated union: a user message has
+ * `text`, an assistant message has a `content` array, and the final `idle`
+ * message carries the run `outcome`.
+ */
+export interface TaskMessage {
+  id?: string;
+  type?: string;
+  text?: string;
+  time?: { created?: number; completed?: number };
+  outcome?: "succeeded" | "failed" | "interrupted";
+  error?: { name?: string; message?: string };
+  content?: Array<{
+    type?: string;
+    text?: string;
+    name?: string;
+    state?: {
+      status?: string;
+      input?: Record<string, unknown>;
+      content?: string | Array<{ type?: string; text?: string }>;
+    };
+  }>;
+}

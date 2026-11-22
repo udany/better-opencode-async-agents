@@ -1,4 +1,7 @@
-import { type ToolDefinition, tool } from "@opencode-ai/plugin";
+import { z } from "zod";
+import { defineTool, type V2ToolDefinition } from "./v2";
+
+const tool = { schema: z };
 import { shortId } from "../helpers";
 import { ERROR_MESSAGES, SUCCESS_MESSAGES, TOOL_DESCRIPTIONS } from "../prompts";
 import type { BackgroundTask } from "../types";
@@ -12,8 +15,9 @@ export function createBackgroundCancel(manager: {
   getTaskWithFallback(id: string): Promise<BackgroundTask | undefined>;
   resolveTaskIdWithFallback(idOrPrefix: string): Promise<string | null>;
   cancelTask(taskId: string): Promise<void>;
-}): ToolDefinition {
-  return tool({
+}): V2ToolDefinition {
+  return defineTool({
+    name: "bgagent_cancel",
     description: TOOL_DESCRIPTIONS.backgroundCancel,
     args: {
       task_id: tool.schema.string(),

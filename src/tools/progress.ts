@@ -1,17 +1,15 @@
-import { type ToolDefinition, tool } from "@opencode-ai/plugin";
+import { z } from "zod";
+import { defineTool, type V2ToolDefinition } from "./v2";
+
+const tool = { schema: z };
 import { BGAGENT_TOOL_NAMES } from "../constants";
 import { formatDuration, formatModel, truncateText } from "../helpers";
 import { ERROR_MESSAGES, TOOL_DESCRIPTIONS } from "../prompts";
-import type { BackgroundTask, SessionPermission } from "../types";
+import type { BackgroundTask, SessionPermission, TaskMessage } from "../types";
 
 // =============================================================================
 // Background Progress Tool Factory (compact metadata, no full history dump)
 // =============================================================================
-
-type TaskMessage = {
-  info?: { role?: string };
-  parts?: Array<{ type?: string; text?: string }>;
-};
 
 const DEFAULT_TAIL = 300;
 const MAX_TAIL = 2000;
@@ -33,10 +31,10 @@ function formatToolPermissions(permissions: SessionPermission[] | null): string[
 }
 
 function extractLatestText(messages: TaskMessage[], tail: number): string {
-  const assistantMessages = (messages ?? []).filter((m) => m.info?.role === "assistant");
+  const assistantMessages = (messages ?? []).filter((m) => m.type === "assistant");
   if (assistantMessages.length === 0) return "";
   const last = assistantMessages[assistantMessages.length - 1];
-  const textParts = last?.parts?.filter((p) => p.type === "text") ?? [];
+  const textParts = last?.content?.filter((p) => p.type === "text") ?? [];
   const text = textParts
     .map((p) => p.text ?? "")
     .filter((t) => t.length > 0)
@@ -101,8 +99,9 @@ export function createBackgroundProgress(manager: {
   getTaskWithFallback(id: string): Promise<BackgroundTask | undefined>;
   getTaskMessages(sessionID: string): Promise<TaskMessage[]>;
   getTaskPermissions(sessionID: string): Promise<SessionPermission[] | null>;
-}): ToolDefinition {
-  return tool({
+}): V2ToolDefinition {
+  return defineTool({
+    name: "bgagent_progress",
     description: TOOL_DESCRIPTIONS.backgroundProgress,
     args: {
       task_id: tool.schema.string(),

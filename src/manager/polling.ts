@@ -5,8 +5,8 @@ import {
   WAITING_FRAMES,
   WAITING_FRAME_INTERVAL,
 } from "../constants";
-import { lastAssistantMessageWasAborted, setTaskStatus } from "../helpers";
-import type { BackgroundTask, OpencodeClient, TaskPhase } from "../types";
+import { lastMessageOutcome, setTaskStatus } from "../helpers";
+import type { BackgroundTask, OpencodeClient, TaskMessage, TaskPhase } from "../types";
 import { captureTaskResultFromMessages } from "./task-lifecycle";
 
 /**
@@ -50,35 +50,19 @@ export function stopPolling(pollingInterval: Timer | undefined): void {
  * Primary completion detection is via session.idle events. This polling
  * function serves as a fallback mechanism when events are missed.
  *
- * This function:
- * - Checks if parent session still exists
- * - Updates task status when sessions become idle (fallback detection)
- * - Updates task progress (tool calls, etc.)
- * - Cleans up old completed tasks
- * - Stops polling when no active tasks remain
+ * V2 writes an `idle` message with an `outcome` when a run ends, so the poll
+ * reads the session's messages instead of a separate status map.
  */
 export async function pollRunningTasks(
-  client: OpencodeClient,
+  ctx: OpencodeClient,
   tasks: Map<string, BackgroundTask>,
   originalParentSessionID: string | null,
   updateTaskProgress: (task: BackgroundTask) => Promise<void>,
   notifyParentSession: (task: BackgroundTask) => void,
   clearAllTasks: () => void,
   stopPolling: () => void,
-  showProgressToast: (allTasks: BackgroundTask[]) => void,
   getTasksArray: () => BackgroundTask[],
-  getTaskMessages?: (
-    sessionID: string
-  ) => Promise<
-    Array<{
-      info?: {
-        role?: string;
-        error?: { name?: string };
-        time?: { created?: number; completed?: number };
-      };
-      parts?: Array<{ type?: string; text?: string }>;
-    }>
-  >,
+  getTaskMessages?: (sessionID: string) => Promise<TaskMessage[]>,
   persistTask?: (task: BackgroundTask) => void,
   emitTaskEvent?: (
     eventType: "task.completed" | "task.error" | "task.cancelled",
@@ -86,9 +70,6 @@ export async function pollRunningTasks(
   ) => void
 ): Promise<void> {
   try {
-    const statusResult = await client.session.status();
-    const allStatuses = (statusResult.data ?? {}) as Record<string, { type: string }>;
-
     const now = Date.now();
 
     // Check if any parent session no longer exists - if so, clear all tasks
@@ -102,100 +83,75 @@ export async function pollRunningTasks(
 
     if (taskAge > 3000 && originalParentSessionID) {
       try {
-        // Check if parent session still exists
-        const parentSession = await client.session.get({
-          path: { id: originalParentSessionID },
-        });
-        if (parentSession.error || !parentSession.data) {
-          clearAllTasks();
-          return;
-        }
+        await ctx.session.get({ sessionID: originalParentSessionID });
       } catch {
-        // Error checking sessions - parent might be deleted
         clearAllTasks();
         return;
       }
     }
 
     for (const task of tasks.values()) {
-      // Handle both running and resumed tasks
       if (task.status !== "running" && task.status !== "resumed") continue;
 
-      // For resumed tasks, skip polling-based completion entirely: the poll's
-      // "missing status + existing assistant message" fallback would false-complete
-      // them (a resumed task already has assistant messages). Their completion is
-      // detected by the session.idle event instead.
+      // For resumed tasks, skip polling-based completion entirely: a resumed
+      // task already has assistant messages, so only the idle event decides.
       if (task.status === "resumed") {
         await updateTaskProgress(task);
         continue;
       }
 
-      // Interactive sessions complete only via bgagent_finish, not on idle
-      // (idle = waiting for the user). Keep tracking progress instead.
+      // Interactive sessions complete only via bgagent_finish, not on idle.
       if (task.kind === "interactive") {
         await updateTaskProgress(task);
         continue;
       }
 
-      const sessionStatus = allStatuses[task.sessionID];
-
-      if (!sessionStatus) {
-        // Fallback: if session isn't in the status response, it may have completed.
-        // Check if there are assistant messages (indicating the agent responded and finished).
-        if (getTaskMessages) {
-          try {
-            const messages = await getTaskMessages(task.sessionID);
-
-            // A manual stop ends in idle just like a normal finish. The aborted
-            // assistant message is the only lasting signal, so read it first.
-            if (lastAssistantMessageWasAborted(messages)) {
-              setTaskStatus(task, "cancelled", {
-                error: "stopped manually",
-                persistFn: persistTask,
-                emitFn: emitTaskEvent,
-              });
-              notifyParentSession(task);
-              continue;
-            }
-
-            const hasAssistantResponse = messages.some(
-              (m) =>
-                m.info?.role === "assistant" &&
-                m.parts?.some((p) => p.type === "text" && p.text && p.text.length > 0)
-            );
-
-            if (hasAssistantResponse) {
-              captureTaskResultFromMessages(task, messages);
-              setTaskStatus(task, "completed", { persistFn: persistTask, emitFn: emitTaskEvent });
-              notifyParentSession(task);
-              continue;
-            }
-          } catch {
-            // Ignore fallback check errors
-          }
-        }
+      if (!getTaskMessages) {
         await updateTaskProgress(task);
         continue;
       }
 
-      if (sessionStatus.type === "idle") {
-        if (getTaskMessages) {
-          try {
-            const messages = await getTaskMessages(task.sessionID);
-            if (lastAssistantMessageWasAborted(messages)) {
-              setTaskStatus(task, "cancelled", {
-                error: "stopped manually",
-                persistFn: persistTask,
-                emitFn: emitTaskEvent,
-              });
-              notifyParentSession(task);
-              continue;
-            }
-            captureTaskResultFromMessages(task, messages);
-          } catch {
-            // Leave the result unset; output falls back to lazy extraction.
-          }
-        }
+      let messages: TaskMessage[];
+      try {
+        messages = await getTaskMessages(task.sessionID);
+      } catch {
+        await updateTaskProgress(task);
+        continue;
+      }
+
+      const outcome = lastMessageOutcome(messages);
+
+      if (outcome === "interrupted") {
+        setTaskStatus(task, "cancelled", {
+          error: "stopped manually",
+          persistFn: persistTask,
+          emitFn: emitTaskEvent,
+        });
+        notifyParentSession(task);
+        continue;
+      }
+
+      if (outcome === "failed") {
+        const idle = [...messages].reverse().find((message) => message.type === "idle");
+        setTaskStatus(task, "error", {
+          error: idle?.error?.message ?? "The task failed.",
+          persistFn: persistTask,
+          emitFn: emitTaskEvent,
+        });
+        notifyParentSession(task);
+        continue;
+      }
+
+      if (outcome === "succeeded") {
+        captureTaskResultFromMessages(task, messages);
+        setTaskStatus(task, "completed", { persistFn: persistTask, emitFn: emitTaskEvent });
+        notifyParentSession(task);
+        continue;
+      }
+
+      const last = messages[messages.length - 1];
+      if (last?.type === "assistant" && typeof last.time?.completed === "number") {
+        captureTaskResultFromMessages(task, messages);
         setTaskStatus(task, "completed", { persistFn: persistTask, emitFn: emitTaskEvent });
         notifyParentSession(task);
         continue;
@@ -237,8 +193,6 @@ export async function pollRunningTasks(
       stopPolling();
       return;
     }
-
-    showProgressToast(getTasksArray());
   } catch {
     // Ignore polling errors
   }
@@ -256,17 +210,12 @@ export async function pollRunningTasks(
  */
 export async function updateTaskProgress(
   task: BackgroundTask,
-  client: OpencodeClient
+  ctx: OpencodeClient
 ): Promise<void> {
   try {
-    const messagesResult = await client.session.messages({
-      path: { id: task.sessionID },
-    });
-
-    if (messagesResult.error || !messagesResult.data) return;
-
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const messages = messagesResult.data as any[];
+    const messages = (await ctx.session.context({
+      sessionID: task.sessionID,
+    })) as TaskMessage[];
 
     let toolCalls = 0;
     const toolCallsByName: Record<string, number> = {};
@@ -274,17 +223,14 @@ export async function updateTaskProgress(
     let totalTextCharCount = 0;
     let hasAnyAssistantContent = false;
 
-    for (const msg of messages) {
-      const parts = msg.parts ?? msg.content ?? [];
-      const role = msg.info?.role ?? msg.role;
+    for (const message of messages) {
+      if (message.type !== "assistant") continue;
 
-      if (role !== "assistant") continue;
-
-      for (const part of parts) {
-        if (part.type === "tool" && part.tool) {
+      for (const part of message.content ?? []) {
+        if (part.type === "tool" && part.name) {
           toolCalls++;
-          toolCallsByName[part.tool] = (toolCallsByName[part.tool] ?? 0) + 1;
-          allTools.push(part.tool);
+          toolCallsByName[part.name] = (toolCallsByName[part.name] ?? 0) + 1;
+          allTools.push(part.name);
           hasAnyAssistantContent = true;
         } else if (part.type === "text" && part.text && part.text.length > 0) {
           totalTextCharCount += part.text.length;

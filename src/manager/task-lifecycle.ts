@@ -1,25 +1,28 @@
-import { type SessionMessage, formatMessagesAsContext, processMessagesForFork } from "../fork";
+import {
+  type SessionMessage,
+  formatMessagesAsContext,
+  processMessagesForFork,
+  toForkMessages,
+} from "../fork";
 import {
   extractFinalAssistantText,
   formatModel,
-  lastAssistantMessageWasAborted,
+  lastMessageOutcome,
   parseModelRef,
   setTaskStatus,
 } from "../helpers";
 import {
   ERROR_MESSAGES,
-  FORK_MESSAGES,
   INTERACTIVE_INSTRUCTIONS,
   buildForkPreamble,
 } from "../prompts";
-import type { BackgroundTask, LaunchInput, OpencodeClient, SessionPermission } from "../types";
-
-/**
- * Fork implementation method:
- * - "inject": session.create + context injection (recommended, UI works)
- * - "native": session.fork API (UI visibility issues with subagent view)
- */
-const FORK_METHOD: "inject" | "native" = "inject";
+import type {
+  BackgroundTask,
+  LaunchInput,
+  OpencodeClient,
+  SessionPermission,
+  TaskMessage,
+} from "../types";
 
 /**
  * Resolves the model to use for a launched background task session.
@@ -30,16 +33,15 @@ const FORK_METHOD: "inject" | "native" = "inject";
  * letting OpenCode fall back to its default resolution.
  */
 export async function resolveLaunchModel(
-  client: OpencodeClient,
+  ctx: OpencodeClient,
   input: { model?: string; parentSessionID: string }
 ): Promise<{ providerID: string; modelID: string } | undefined> {
   if (input.model) {
     return parseModelRef(input.model);
   }
   try {
-    const parent = await client.session.get({ path: { id: input.parentSessionID } });
-    const model = (parent as { data?: { model?: { providerID?: string; id?: string } } })?.data
-      ?.model;
+    const parent = await ctx.session.get({ sessionID: input.parentSessionID });
+    const model = parent.model;
     if (model?.providerID && model?.id) {
       return { providerID: model.providerID, modelID: model.id };
     }
@@ -81,18 +83,10 @@ const PROMPT_START_POLL_MS = 500;
  * @returns Agent names, or null when the list cannot be read — in that case the
  *   caller must rely on `watchPromptStart` instead of blocking the launch.
  */
-export async function listAvailableAgents(client: OpencodeClient): Promise<string[] | null> {
+export async function listAvailableAgents(ctx: OpencodeClient): Promise<string[] | null> {
   try {
-    // `app.agents` is present at runtime in current OpenCode builds; the generated
-    // SDK type may lag behind, hence the defensive shape read.
-    const api = (client as unknown as { app?: { agents?: () => Promise<unknown> } }).app;
-    if (typeof api?.agents !== "function") return null;
-
-    const result = await api.agents();
-    const data = Array.isArray(result)
-      ? result
-      : ((result as { data?: unknown } | undefined)?.data as unknown);
-
+    const result = await ctx.agent.list();
+    const data = Array.isArray(result) ? result : result.data;
     if (!Array.isArray(data)) return null;
 
     const names = data
@@ -106,20 +100,12 @@ export async function listAvailableAgents(client: OpencodeClient): Promise<strin
 }
 
 /**
- * Best-effort check of whether a session is currently working.
- * OpenCode only reports non-idle sessions in `session.status()`, so an absent entry
- * means idle.
+ * V2 does not expose the live session-status map to plugins. A prompt is
+ * admitted by writing its user message before execution starts, so the
+ * watchdog below can rely on the presence of messages alone.
  */
-async function isSessionBusy(sessionID: string, client: OpencodeClient): Promise<boolean> {
-  try {
-    const result = await client.session.status();
-    const all = (result.data ?? {}) as Record<string, { type?: string } | undefined>;
-    const entry = all[sessionID];
-    if (!entry) return false;
-    return entry.type !== "idle";
-  } catch {
-    return false;
-  }
+async function isSessionBusy(_sessionID: string, _ctx: OpencodeClient): Promise<boolean> {
+  return false;
 }
 
 /**
@@ -208,7 +194,7 @@ export async function watchPromptStart(
 export async function launchTask(
   input: LaunchInput,
   tasks: Map<string, BackgroundTask>,
-  client: OpencodeClient,
+  ctx: OpencodeClient,
   getOrCreateBatchId: () => string,
   setOriginalParentSessionID: (sessionID: string | null) => void,
   startPolling: () => void,
@@ -225,7 +211,7 @@ export async function launchTask(
 
   // Fail fast on an agent this project cannot launch. Without this, the session is
   // created and then dies silently inside prompt_async (see watchPromptStart).
-  const availableAgents = await listAvailableAgents(client);
+  const availableAgents = await listAvailableAgents(ctx);
   if (availableAgents && !availableAgents.includes(input.agent)) {
     throw new Error(ERROR_MESSAGES.agentUnavailable(input.agent, availableAgents));
   }
@@ -236,101 +222,51 @@ export async function launchTask(
   // it wins.
   const titlePrefix = resolveTitlePrefix(input.titlePrefix, input.fork ?? false);
 
+  // Resolve the model up-front so it is stored on the task and visible to the
+  // orchestrator. Invalid overrides throw here (before a session is created).
+  const launchModel = await resolveLaunchModel(ctx, input);
+
   let sessionID: string;
-
-  if (input.fork && FORK_METHOD === "native") {
-    // === NATIVE: Use session.fork API ===
-    const forkResult = await client.session.fork({
-      path: { id: input.parentSessionID },
+  try {
+    const created = await ctx.session.create({
+      title: `${titlePrefix}${input.description}`,
+      agent: input.agent,
+      ...(launchModel
+        ? { model: { providerID: launchModel.providerID, id: launchModel.modelID } }
+        : {}),
     });
+    sessionID = created.id;
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    throw new Error(`Failed to create background session: ${message}`);
+  }
 
-    if (forkResult.error || !forkResult.data) {
-      throw new Error(`Failed to fork session: ${forkResult.error ?? "No data returned"}`);
-    }
+  // Fork mode: inject the parent's messages as a synthetic message. V2 does not
+  // expose session.fork to plugins, so this is the supported context-copy path.
+  if (input.fork) {
+    try {
+      const parentMessages = (await ctx.session.context({
+        sessionID: input.parentSessionID,
+      })) as TaskMessage[];
+      const forkedMessages: SessionMessage[] = toForkMessages(parentMessages);
 
-    sessionID = forkResult.data.id;
+      if (forkedMessages.length > 0) {
+        const { messages: processedMessages, stats } = processMessagesForFork(forkedMessages);
+        const contextText = formatMessagesAsContext(processedMessages, stats);
 
-    // Try to set parentID for UI (may not work)
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    await (client.session as any)
-      .update({
-        path: { id: sessionID },
-        body: {
-          parentID: input.parentSessionID,
-          title: `${titlePrefix}${input.description}`,
-        },
-      })
-      .catch(() => {});
-
-    // Inject preamble (native fork doesn't process messages, so use default stats)
-    await client.session.prompt({
-      path: { id: sessionID },
-      body: {
-        noReply: true,
-        parts: [
-          {
-            type: "text",
-            text: buildForkPreamble({
-              compactionDetected: false,
-              tierDistribution: { tier1: 0, tier2: 0, tier3: 0 },
-              removedMessages: 0,
-            }),
-          },
-        ],
-      },
-    });
-  } else {
-    // === INJECT (default): session.create + context injection ===
-    // Deliberately do NOT set parentID: background sessions are created as
-    // normal (root) conversations so they appear in the conversation list and
-    // can be inspected directly in the UI. Parent linkage is tracked by the
-    // manager (task.parentSessionID), not by the session's parent_id.
-    const createResult = await client.session.create({
-      body: {
-        title: `${titlePrefix}${input.description}`,
-      },
-    });
-
-    if (createResult.error) {
-      throw new Error(`Failed to create background session: ${createResult.error}`);
-    }
-
-    sessionID = createResult.data.id;
-
-    // Fork mode: inject parent context
-    if (input.fork) {
-      try {
-        const messagesResult = await client.session.messages({
-          path: { id: input.parentSessionID },
-        });
-
-        if (!messagesResult.error && messagesResult.data) {
-          const parentMessages = messagesResult.data as SessionMessage[];
-
-          if (parentMessages.length > 0) {
-            const { messages: processedMessages, stats } = processMessagesForFork(parentMessages);
-            const contextText = formatMessagesAsContext(processedMessages, stats);
-
-            if (contextText) {
-              const preamble = buildForkPreamble(stats);
-              const contextWithPreamble = `${preamble}\n\n${contextText}`;
-              await client.session.prompt({
-                path: { id: sessionID },
-                body: { noReply: true, parts: [{ type: "text", text: contextWithPreamble }] },
-              });
-            }
-          }
+        if (contextText) {
+          const preamble = buildForkPreamble(stats);
+          await ctx.session.synthetic({
+            sessionID,
+            text: `${preamble}\n\n${contextText}`,
+          });
         }
-      } catch {
-        // Continue without context if fetching fails
       }
+    } catch {
+      // Continue without inherited context if reading the parent fails.
     }
   }
   const batchId = getOrCreateBatchId();
-
-  // Resolve the model up-front so it is stored on the task and visible to the
-  // orchestrator. Invalid overrides throw here (before a session is created).
-  const launchModel = await resolveLaunchModel(client, input);
 
   const task: BackgroundTask = {
     sessionID,
@@ -375,68 +311,35 @@ export async function launchTask(
 
   startPolling();
 
-  // Fetch agent config to check for explicit bgagent tool overrides.
-  // Default: orchestration tools (task/cancel/clear/steer/progress/rename) are
-  // blocked for spawned agents to prevent recursion. bgagent_report is the
-  // child->parent channel, so it is enabled by default; an agent opts out by
-  // setting it to false explicitly.
-  const configResult = await client.config.get();
-  const agentToolConfig = configResult.data?.agent?.[input.agent]?.tools ?? {};
-  const bgagentToolOverrides = {
-    bgagent_task: agentToolConfig["bgagent_task"] === true,
-    bgagent_output: agentToolConfig["bgagent_output"] === true,
-    bgagent_cancel: agentToolConfig["bgagent_cancel"] === true,
-    bgagent_list: agentToolConfig["bgagent_list"] === true,
-    bgagent_clear: agentToolConfig["bgagent_clear"] === true,
-    bgagent_steer: agentToolConfig["bgagent_steer"] === true,
-    bgagent_progress: agentToolConfig["bgagent_progress"] === true,
-    bgagent_report: agentToolConfig["bgagent_report"] !== false,
-    bgagent_rename: agentToolConfig["bgagent_rename"] === true,
-    bgagent_finish: agentToolConfig["bgagent_finish"] === true,
-  };
+  // The child's tool access is restricted per model request by the context hook
+  // in index.ts, using the task kind and the child's agent. Interactive tasks
+  // additionally allow finish and rename.
+  const promptText = input.interactive
+    ? `${input.prompt}\n\n${INTERACTIVE_INSTRUCTIONS}`
+    : input.prompt;
 
-  const parts: Array<{ type: "text"; text: string; synthetic?: boolean }> = [
-    { type: "text", text: input.prompt },
-  ];
-  if (input.interactive) {
-    // Interactive sessions must know the user can see/message them and that idle
-    // is not completion — they complete by calling bgagent_finish. Also make sure
-    // the child can actually call finish/rename regardless of its agent config.
-    bgagentToolOverrides.bgagent_finish = true;
-    bgagentToolOverrides.bgagent_rename = true;
-    parts.push({ type: "text", text: INTERACTIVE_INSTRUCTIONS, synthetic: true });
-  }
-
-  client.session
-    .promptAsync({
-      path: { id: sessionID },
-      body: {
-        agent: input.agent,
-        ...(launchModel ? { model: launchModel } : {}),
-        tools: bgagentToolOverrides,
-        parts,
-      },
-    })
-    .catch((error) => {
-      const existingTask = tasks.get(task.sessionID);
-      if (existingTask) {
-        existingTask.status = "error";
-        const errorMessage = error instanceof Error ? error.message : String(error);
-        if (errorMessage.includes("agent.name") || errorMessage.includes("undefined")) {
-          existingTask.error = `Agent "${input.agent}" not found. Make sure the agent is registered.`;
-        } else {
-          existingTask.error = errorMessage;
-        }
-        existingTask.completedAt = new Date().toISOString();
-        emitTaskEvent?.("task.error", existingTask);
-        notifyParentSession(existingTask);
+  try {
+    await ctx.session.prompt({ sessionID, text: promptText });
+  } catch (error) {
+    const existingTask = tasks.get(task.sessionID);
+    if (existingTask) {
+      existingTask.status = "error";
+      const errorMessage = error instanceof Error ? error.message : String(error);
+      if (errorMessage.includes("agent.name") || errorMessage.includes("undefined")) {
+        existingTask.error = `Agent "${input.agent}" not found. Make sure the agent is registered.`;
+      } else {
+        existingTask.error = errorMessage;
       }
-    });
+      existingTask.completedAt = new Date().toISOString();
+      emitTaskEvent?.("task.error", existingTask);
+      notifyParentSession(existingTask);
+    }
+  }
 
   // The rejection above only fires for transport-level errors. Agent/model
   // rejections happen inside the server after the 204, so watch for the first
   // message landing and fail the task if it never does.
-  void watchPromptStart(task, client, { notifyParentSession, emitTaskEvent, persistTask });
+  void watchPromptStart(task, ctx, { notifyParentSession, emitTaskEvent, persistTask });
 
   return task;
 }
@@ -463,7 +366,7 @@ export async function cancelTask(
     );
   }
 
-  client.session.abort({ path: { id: task.sessionID } }).catch(() => {});
+  void client.session.interrupt({ sessionID: task.sessionID }).catch(() => {});
 
   task.status = "cancelled";
   task.completedAt = new Date().toISOString();
@@ -474,34 +377,10 @@ export async function cancelTask(
  */
 export async function getTaskMessages(
   sessionID: string,
-  client: OpencodeClient
-): Promise<
-  Array<{
-    info?: {
-      role?: string;
-      error?: { name?: string };
-      time?: { created?: number; completed?: number };
-    };
-    parts?: Array<{ type?: string; text?: string }>;
-  }>
-> {
-  const messagesResult = await client.session.messages({
-    path: { id: sessionID },
-  });
-
-  if (messagesResult.error) {
-    throw new Error(`Error fetching messages: ${messagesResult.error}`);
-  }
-
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  return ((messagesResult as any).data ?? messagesResult) as Array<{
-    info?: {
-      role?: string;
-      error?: { name?: string };
-      time?: { created?: number; completed?: number };
-    };
-    parts?: Array<{ type?: string; text?: string }>;
-  }>;
+  ctx: OpencodeClient
+): Promise<TaskMessage[]> {
+  const messages = await ctx.session.context({ sessionID });
+  return messages as TaskMessage[];
 }
 
 /**
@@ -511,7 +390,7 @@ export async function getTaskMessages(
  */
 export function captureTaskResultFromMessages(
   task: BackgroundTask,
-  messages: Array<{ info?: { role?: string }; parts?: Array<{ type?: string; text?: string }> }>
+  messages: TaskMessage[]
 ): void {
   const text = extractFinalAssistantText(messages);
   if (text) task.result = text;
@@ -525,9 +404,7 @@ export function captureTaskResultFromMessages(
  */
 export async function captureTaskResult(
   task: BackgroundTask,
-  getMessages: (
-    sessionID: string
-  ) => Promise<Array<{ info?: { role?: string }; parts?: Array<{ type?: string; text?: string }> }>>
+  getMessages: (sessionID: string) => Promise<TaskMessage[]>
 ): Promise<void> {
   try {
     const messages = await getMessages(task.sessionID);
@@ -552,21 +429,10 @@ export async function captureTaskResult(
  */
 export async function checkAndUpdateTaskStatus(
   task: BackgroundTask,
-  client: OpencodeClient,
+  _ctx: OpencodeClient,
   notifyParentSession: (task: BackgroundTask) => void,
   skipNotification = false,
-  getTaskMessages?: (
-    sessionID: string
-  ) => Promise<
-    Array<{
-      info?: {
-        role?: string;
-        error?: { name?: string };
-        time?: { created?: number; completed?: number };
-      };
-      parts?: Array<{ type?: string; text?: string }>;
-    }>
-  >,
+  getTaskMessages?: (sessionID: string) => Promise<TaskMessage[]>,
   emitTaskEvent?: (
     eventType: "task.completed" | "task.error" | "task.cancelled",
     task: BackgroundTask
@@ -582,88 +448,55 @@ export async function checkAndUpdateTaskStatus(
     return task;
   }
 
-  const completeTask = async (): Promise<BackgroundTask> => {
-    if (getTaskMessages) {
-      await captureTaskResult(task, getTaskMessages);
-    }
-    task.status = "completed";
-    task.completedAt = new Date().toISOString();
-    emitTaskEvent?.("task.completed", task);
+  if (!getTaskMessages) {
+    return task;
+  }
 
+  let messages: TaskMessage[];
+  try {
+    messages = await getTaskMessages(task.sessionID);
+  } catch {
+    return task;
+  }
+
+  const finish = (
+    status: "completed" | "error" | "cancelled",
+    error?: string
+  ): BackgroundTask => {
+    setTaskStatus(task, status, {
+      error,
+      persistFn: (t) => void persistTask?.(t),
+      emitFn: emitTaskEvent,
+    });
     if (!skipNotification) {
       notifyParentSession(task);
     }
     return task;
   };
 
-  /**
-   * A manual stop ends in idle exactly like a normal finish. The aborted assistant
-   * message is the only lasting signal, so an idle session must be inspected before
-   * it can be called complete.
-   */
-  const cancelIfAborted = async (): Promise<boolean> => {
-    if (!getTaskMessages) return false;
-    try {
-      const messages = await getTaskMessages(task.sessionID);
-      if (!lastAssistantMessageWasAborted(messages)) return false;
+  const outcome = lastMessageOutcome(messages);
 
-      task.status = "cancelled";
-      task.error = "stopped manually";
-      task.completedAt = new Date().toISOString();
-      emitTaskEvent?.("task.cancelled", task);
-      await persistTask?.(task);
-      if (!skipNotification) {
-        notifyParentSession(task);
-      }
-      return true;
-    } catch {
-      return false;
-    }
-  };
+  if (outcome === "interrupted") {
+    return finish("cancelled", "stopped manually");
+  }
 
-  try {
-    const statusResult = await client.session.status();
-    const allStatuses = (statusResult.data ?? {}) as Record<string, { type: string }>;
-    const sessionStatus = allStatuses[task.sessionID];
+  if (outcome === "failed") {
+    const idle = [...messages].reverse().find((message) => message.type === "idle");
+    return finish("error", idle?.error?.message ?? "The task failed.");
+  }
 
-    if (sessionStatus?.type === "idle") {
-      if (await cancelIfAborted()) return task;
-      return completeTask();
-    }
+  if (outcome === "succeeded") {
+    await captureTaskResult(task, getTaskMessages);
+    return finish("completed");
+  }
 
-    // Fallback: if session isn't in the status response, it may have completed.
-    // Check if there are assistant messages (indicating the agent responded and finished).
-    if (!sessionStatus && getTaskMessages) {
-      try {
-        const messages = await getTaskMessages(task.sessionID);
-        if (lastAssistantMessageWasAborted(messages)) {
-          task.status = "cancelled";
-          task.error = "stopped manually";
-          task.completedAt = new Date().toISOString();
-          emitTaskEvent?.("task.cancelled", task);
-          await persistTask?.(task);
-          if (!skipNotification) {
-            notifyParentSession(task);
-          }
-          return task;
-        }
-
-        const hasAssistantResponse = messages.some(
-          (m) =>
-            m.info?.role === "assistant" &&
-            m.parts?.some((p) => p.type === "text" && p.text && p.text.length > 0)
-        );
-
-        if (hasAssistantResponse) {
-          await completeTask();
-          return task;
-        }
-      } catch {
-        // Ignore fallback check errors
-      }
-    }
-  } catch {
-    // Ignore status check errors
+  // No idle marker yet. A finished assistant turn is the only other signal that
+  // the run produced an answer, so treat it as complete rather than waiting for
+  // an event that may have been missed.
+  const last = messages[messages.length - 1];
+  if (last?.type === "assistant" && typeof last.time?.completed === "number") {
+    await captureTaskResult(task, getTaskMessages);
+    return finish("completed");
   }
 
   return task;
@@ -676,14 +509,14 @@ export async function checkAndUpdateTaskStatus(
  */
 export function clearAllTasks(
   tasks: Map<string, BackgroundTask>,
-  client: OpencodeClient,
+  ctx: OpencodeClient,
   stopPolling: () => void
 ): void {
   stopPolling();
 
   for (const task of tasks.values()) {
     if (task.status === "running") {
-      client.session.abort({ path: { id: task.sessionID } }).catch(() => {});
+  void ctx.session.interrupt({ sessionID: task.sessionID }).catch(() => {});
     }
   }
 
@@ -697,13 +530,16 @@ export function clearAllTasks(
  */
 export async function getSessionPermissions(
   sessionID: string,
-  client: OpencodeClient
+  ctx: OpencodeClient
 ): Promise<SessionPermission[] | null> {
   try {
-    const result = await client.session.get({ path: { id: sessionID } });
-    // `permission` is present at runtime but absent from the generated SDK type.
-    const permission = (result.data as { permission?: SessionPermission[] } | undefined)?.permission;
-    return Array.isArray(permission) ? permission : [];
+    const result = await ctx.session.get({ sessionID });
+    const permissions = result.permissions ?? [];
+    return permissions.map((rule) => ({
+      permission: rule.action,
+      pattern: rule.resource,
+      action: rule.effect,
+    }));
   } catch {
     return null;
   }
@@ -714,11 +550,11 @@ export async function getSessionPermissions(
  */
 export async function checkSessionExists(
   sessionID: string,
-  client: OpencodeClient
+  ctx: OpencodeClient
 ): Promise<boolean> {
   try {
-    const result = await client.session.get({ path: { id: sessionID } });
-    return !result.error && !!result.data;
+    await ctx.session.get({ sessionID });
+    return true;
   } catch {
     return false;
   }

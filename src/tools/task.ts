@@ -1,4 +1,4 @@
-import { type ToolDefinition, tool } from "@opencode-ai/plugin";
+import { z } from "zod";
 import { formatModel, parseModelRef, uniqueShortId } from "../helpers";
 import {
   ERROR_MESSAGES,
@@ -9,6 +9,9 @@ import {
 } from "../prompts";
 import type { BackgroundTask, LaunchInput, ModelRef } from "../types";
 import { type ResumeManager, executeResume, validateResumeTask } from "./resume";
+import { defineTool, type V2ToolDefinition } from "./v2";
+
+const tool = { schema: z };
 
 // =============================================================================
 // Combined Manager Interface (supports both launch and resume)
@@ -29,8 +32,9 @@ interface TaskManager extends ResumeManager {
  * @param manager - BackgroundManager instance with launch() and resume methods
  * @returns Tool definition for background_task
  */
-export function createBackgroundTask(manager: TaskManager): ToolDefinition {
-  return tool({
+export function createBackgroundTask(manager: TaskManager): V2ToolDefinition {
+  return defineTool({
+    name: "bgagent_task",
     description: TOOL_DESCRIPTIONS.backgroundTask,
     args: {
       resume: tool.schema.string().optional(),

@@ -1,4 +1,7 @@
-import { type ToolDefinition, tool } from "@opencode-ai/plugin";
+import { z } from "zod";
+import { defineTool, type V2ToolDefinition } from "./v2";
+
+const tool = { schema: z };
 import { ERROR_MESSAGES, TOOL_DESCRIPTIONS } from "../prompts";
 
 // =============================================================================
@@ -7,8 +10,9 @@ import { ERROR_MESSAGES, TOOL_DESCRIPTIONS } from "../prompts";
 
 export function createBackgroundFinish(manager: {
   finishTask(childSessionID: string, message?: string): Promise<string>;
-}): ToolDefinition {
-  return tool({
+}): V2ToolDefinition {
+  return defineTool({
+    name: "bgagent_finish",
     description: TOOL_DESCRIPTIONS.backgroundFinish,
     args: {
       message: tool.schema
