@@ -6,6 +6,7 @@ import {
 } from "../fork";
 import {
   extractFinalAssistantText,
+  currentRunOutcome,
   formatModel,
   lastMessageOutcome,
   parseModelRef,
@@ -328,7 +329,9 @@ export async function launchTask(
     : input.prompt;
 
   try {
-    await ctx.session.prompt({ sessionID, text: promptText });
+    const queuedPrompt = await ctx.session.prompt({ sessionID, text: promptText });
+    task.lastPromptMessageID = queuedPrompt.id;
+    await persistTask?.(task);
   } catch (error) {
     const existingTask = tasks.get(task.sessionID);
     if (existingTask) {
@@ -401,7 +404,15 @@ export function captureTaskResultFromMessages(
   task: BackgroundTask,
   messages: TaskMessage[]
 ): void {
-  const text = extractFinalAssistantText(messages);
+  let currentRunMessages = messages;
+  if (task.lastPromptMessageID) {
+    const promptIndex = messages.findIndex(
+      (message) => message.id === task.lastPromptMessageID && message.type === "user"
+    );
+    if (promptIndex < 0) return;
+    currentRunMessages = messages.slice(promptIndex + 1);
+  }
+  const text = extractFinalAssistantText(currentRunMessages);
   if (text) task.result = text;
 }
 
@@ -448,7 +459,7 @@ export async function checkAndUpdateTaskStatus(
   ) => void,
   persistTask?: (task: BackgroundTask) => Promise<void>
 ): Promise<BackgroundTask> {
-  if (task.status !== "running") {
+  if (task.status !== "running" && task.status !== "resumed") {
     return task;
   }
 
@@ -483,7 +494,11 @@ export async function checkAndUpdateTaskStatus(
     return task;
   };
 
-  const outcome = lastMessageOutcome(messages);
+  const outcome = task.lastPromptMessageID
+    ? currentRunOutcome(messages, task.lastPromptMessageID)
+    : task.resumeCount === 0
+      ? lastMessageOutcome(messages)
+      : undefined;
 
   if (outcome === "interrupted") {
     return finish("cancelled", "stopped manually");

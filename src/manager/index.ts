@@ -1,6 +1,6 @@
 import type { Plugin } from "@opencode/plugin";
 import { BGAGENT_CHILD_BLOCKED } from "../constants";
-import { lastMessageOutcome, setTaskStatus, shortId } from "../helpers";
+import { currentRunOutcome, lastMessageOutcome, setTaskStatus, shortId } from "../helpers";
 import { ERROR_MESSAGES, SUCCESS_MESSAGES } from "../prompts";
 import { getPersistedTask, loadTasks, saveTask } from "../storage";
 import type {
@@ -62,6 +62,7 @@ function reconstructTask(sessionID: string, persisted: PersistedTask): Backgroun
     completedAt: persisted.completedAt,
     error: persisted.error,
     result: persisted.result,
+    lastPromptMessageID: persisted.lastPromptMessageID,
     batchId: persisted.batchId ?? "",
     resumeCount: persisted.resumeCount ?? 0,
     isForked: persisted.isForked ?? false,
@@ -191,6 +192,7 @@ export class BackgroundManager {
       completedAt: task.completedAt,
       error: task.error,
       result: task.result,
+      lastPromptMessageID: task.lastPromptMessageID,
       progress: task.progress,
       startedAt: task.startedAt,
       batchId: task.batchId,
@@ -429,7 +431,11 @@ export class BackgroundManager {
       } else if (last.type === "user") {
         return;
       } else if (last.type === "idle") {
-        const outcome = lastMessageOutcome(messages);
+        if (task.resumeCount > 0 && !task.lastPromptMessageID) return;
+        const outcome = task.lastPromptMessageID
+          ? currentRunOutcome(messages, task.lastPromptMessageID)
+          : lastMessageOutcome(messages);
+        if (!outcome) return;
         if (outcome === "interrupted") {
           task.status = "cancelled";
           task.error = "stopped manually";
@@ -591,28 +597,23 @@ export class BackgroundManager {
     // notification when its resumed turn finishes.
     resetNotificationState(task.sessionID);
 
-    // Non-blocking: inject the follow-up. Completion is detected by the normal
-    // session.idle/poll path — resume never waits synchronously and never
-    // invents a timeout (which previously produced spurious "failed" notices).
-    // When `model` is given, this turn (and subsequent ones) runs on it.
-    void (async () => {
-      try {
-        if (model) {
-          task.model = model;
-          await this.ctx.session.switchModel({
-            sessionID: task.sessionID,
-            model: { providerID: model.providerID, id: model.modelID },
-          });
-        }
-        await this.ctx.session.prompt({
-          sessionID: task.sessionID,
-          text: message,
-          delivery: "steer",
-        });
-      } catch {
-        // Ignore — the task's idle/error detection handles the outcome.
-      }
-    })();
+    // The prompt API returns its inbox message as soon as it is queued; it does
+    // not wait for the agent turn. Save that ID so event and poll completion
+    // checks can distinguish this turn from older idle records.
+    if (model) {
+      task.model = model;
+      await this.ctx.session.switchModel({
+        sessionID: task.sessionID,
+        model: { providerID: model.providerID, id: model.modelID },
+      });
+    }
+    const queuedPrompt = await this.ctx.session.prompt({
+      sessionID: task.sessionID,
+      text: message,
+      delivery: "steer",
+    });
+    task.lastPromptMessageID = queuedPrompt.id;
+    await this.persistTask(task);
   }
 
   // ===========================================================================
@@ -633,11 +634,13 @@ export class BackgroundManager {
         model: { providerID: model.providerID, id: model.modelID },
       });
     }
-    await this.ctx.session.prompt({
+    const queuedPrompt = await this.ctx.session.prompt({
       sessionID: task.sessionID,
       text: message,
       delivery: "steer",
     });
+    task.lastPromptMessageID = queuedPrompt.id;
+    await this.persistTask(task);
   }
 
   /**

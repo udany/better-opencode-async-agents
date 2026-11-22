@@ -5,7 +5,7 @@ import {
   WAITING_FRAMES,
   WAITING_FRAME_INTERVAL,
 } from "../constants";
-import { lastMessageOutcome, setTaskStatus } from "../helpers";
+import { currentRunOutcome, lastMessageOutcome, setTaskStatus } from "../helpers";
 import type { BackgroundTask, OpencodeClient, TaskMessage, TaskPhase } from "../types";
 import { captureTaskResultFromMessages } from "./task-lifecycle";
 
@@ -17,10 +17,11 @@ import { captureTaskResultFromMessages } from "./task-lifecycle";
  * 1. Fallback for when events are missed (e.g., during reconnection)
  * 2. Progress updates for the toast display (tool calls, etc.)
  *
- * Polls every 100ms for responsive progress updates.
- * Events provide immediate completion notification when available.
+ * Progress updates are polled every 100ms. Terminal-state history checks are
+ * limited to COMPLETION_FALLBACK_INTERVAL_MS because terminal events are primary.
  */
 const POLLING_INTERVAL_MS = 100;
+export const COMPLETION_FALLBACK_INTERVAL_MS = 5000;
 
 export function startPolling(
   pollingInterval: Timer | undefined,
@@ -93,19 +94,21 @@ export async function pollRunningTasks(
     for (const task of tasks.values()) {
       if (task.status !== "running" && task.status !== "resumed") continue;
 
-      // For resumed tasks, skip polling-based completion entirely: a resumed
-      // task already has assistant messages, so only the idle event decides.
-      if (task.status === "resumed") {
-        await updateTaskProgress(task);
-        continue;
-      }
-
       // Interactive sessions complete only via bgagent_finish, not on idle.
       if (task.kind === "interactive") {
         await updateTaskProgress(task);
         continue;
       }
 
+      if (
+        task.lastCompletionCheckAt !== undefined &&
+        now - task.lastCompletionCheckAt < COMPLETION_FALLBACK_INTERVAL_MS
+      ) {
+        await updateTaskProgress(task);
+        continue;
+      }
+
+      task.lastCompletionCheckAt = now;
       if (!getTaskMessages) {
         await updateTaskProgress(task);
         continue;
@@ -119,7 +122,14 @@ export async function pollRunningTasks(
         continue;
       }
 
-      const outcome = lastMessageOutcome(messages);
+      // An event and this poll can both observe the same idle. Only the first
+      // caller that still sees an active task may perform the terminal transition.
+      if (task.status !== "running" && task.status !== "resumed") continue;
+      const outcome = task.lastPromptMessageID
+        ? currentRunOutcome(messages, task.lastPromptMessageID)
+        : task.resumeCount === 0
+          ? lastMessageOutcome(messages)
+          : undefined;
 
       if (outcome === "interrupted") {
         setTaskStatus(task, "cancelled", {

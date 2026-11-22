@@ -1,6 +1,6 @@
-import { lastMessageOutcome, setTaskStatus } from "../helpers";
+import { currentRunOutcome, lastMessageOutcome, setTaskStatus } from "../helpers";
 import type { BackgroundTask, OpencodeClient, TaskMessage } from "../types";
-import { captureTaskResult, captureTaskResultFromMessages } from "./task-lifecycle";
+import { captureTaskResultFromMessages } from "./task-lifecycle";
 
 // =============================================================================
 // Event Handling Functions
@@ -27,7 +27,13 @@ export function startEventSubscription(
       try {
         for await (const event of ctx.event.subscribe({
           signal: controller.signal,
-          types: ["session.idle", "session.deleted"],
+          types: [
+            "session.execution.succeeded",
+            "session.execution.failed",
+            "session.execution.interrupted",
+            "session.idle",
+            "session.deleted",
+          ],
         })) {
           await handleEvent(event as unknown as PluginEvent);
         }
@@ -46,7 +52,8 @@ export function startEventSubscription(
 
 /**
  * Handles incoming events and triggers appropriate actions.
- * Primary completion detection mechanism via session.idle events.
+ * Primary completion detection uses session.execution terminal events.
+ * session.idle remains a fallback for SDK versions that emit only idle.
  */
 export async function handleEvent(
   event: PluginEvent,
@@ -97,59 +104,96 @@ export async function handleEvent(
   }
 
   if (event.type === "session.idle") {
-    const sessionID = data.sessionID as string | undefined;
-    if (!sessionID) return;
-
-    const task = getTasksArray().find((t) => t.sessionID === sessionID);
-    if (!task) return;
-
-    // Interactive sessions complete only when the agent calls bgagent_finish —
-    // going idle just means "waiting for the user", so never auto-complete them.
-    if (task.kind === "interactive") return;
-
-    // Complete running and resumed tasks on idle. Resumed tasks are deliberately
-    // NOT completed by the poll loop, so the idle event is their completion signal.
-    if (task.status !== "running" && task.status !== "resumed") return;
-
-    // The idle message records how the run ended: succeeded, failed or
-    // interrupted. Read it before deciding, because an interrupted run also
-    // produces a plain session.idle event.
-    if (getTaskMessages) {
-      try {
-        const messages = await getTaskMessages(task.sessionID);
-        const outcome = lastMessageOutcome(messages);
-
-        if (outcome === "interrupted") {
-          setTaskStatus(task, "cancelled", {
-            error: "stopped manually",
-            persistFn: persistTask,
-            emitFn: emitTaskEvent,
-          });
-          notifyParentSession(task);
-          return;
-        }
-
-        if (outcome === "failed") {
-          const idle = [...messages].reverse().find((message) => message.type === "idle");
-          setTaskStatus(task, "error", {
-            error: idle?.error?.message ?? "The task failed.",
-            persistFn: persistTask,
-            emitFn: emitTaskEvent,
-          });
-          notifyParentSession(task);
-          return;
-        }
-
-        // Capture the result from these messages so we do not fetch them twice.
-        captureTaskResultFromMessages(task, messages);
-      } catch {
-        // Fall back to the normal capture path below.
-        await captureTaskResult(task, getTaskMessages);
-      }
-    }
-
-    setTaskStatus(task, "completed", { persistFn: persistTask, emitFn: emitTaskEvent });
-    // Trigger notification immediately on event-based completion
-    notifyParentSession(task);
+    await finishTaskFromEvent(event, callbacks);
+  } else if (
+    event.type === "session.execution.succeeded" ||
+    event.type === "session.execution.failed" ||
+    event.type === "session.execution.interrupted"
+  ) {
+    await finishTaskFromEvent(event, callbacks);
   }
+}
+
+async function finishTaskFromEvent(
+  event: PluginEvent,
+  callbacks: {
+    getTasksArray: () => BackgroundTask[];
+    notifyParentSession: (task: BackgroundTask) => void;
+    persistTask: (task: BackgroundTask) => void;
+    emitTaskEvent?: (
+      eventType: "task.completed" | "task.error" | "task.cancelled",
+      task: BackgroundTask
+    ) => void;
+    getTaskMessages?: (sessionID: string) => Promise<TaskMessage[]>;
+  }
+): Promise<void> {
+  const { getTasksArray, notifyParentSession, persistTask, emitTaskEvent, getTaskMessages } = callbacks;
+  const data = event.data ?? {};
+  const sessionID = data.sessionID as string | undefined;
+  if (!sessionID) return;
+
+  const task = getTasksArray().find((candidate) => candidate.sessionID === sessionID);
+  if (!task || task.kind === "interactive") return;
+  if (task.status !== "running" && task.status !== "resumed") return;
+
+  let outcome: "succeeded" | "failed" | "interrupted" | undefined;
+  if (event.type === "session.execution.succeeded") {
+    outcome = "succeeded";
+  } else if (event.type === "session.execution.failed") {
+    outcome = "failed";
+  } else if (event.type === "session.execution.interrupted") {
+    outcome = "interrupted";
+  }
+
+  let messages: TaskMessage[] | undefined;
+  if (getTaskMessages) {
+    try {
+      messages = await getTaskMessages(sessionID);
+      // session.idle has no outcome in its event payload. Use history to
+      // classify it; execution terminal events do not depend on history.
+      if (event.type === "session.idle") {
+        outcome = task.lastPromptMessageID
+          ? currentRunOutcome(messages, task.lastPromptMessageID)
+          : task.resumeCount === 0
+            ? lastMessageOutcome(messages)
+            : undefined;
+      }
+    } catch {
+      // The event still establishes that execution ended. A missing history
+      // read can hide the final text, but must not hide the completion notice.
+    }
+  }
+
+  if (!outcome) return;
+  // A history read can overlap a later resume or another terminal event.
+  if (task.status !== "running" && task.status !== "resumed") return;
+
+  if (outcome === "interrupted") {
+    setTaskStatus(task, "cancelled", {
+      error:
+        event.type === "session.idle" ||
+        (event.type === "session.execution.interrupted" && data.reason === "user")
+          ? "stopped manually"
+          : "The task was interrupted.",
+      persistFn: persistTask,
+      emitFn: emitTaskEvent,
+    });
+  } else if (outcome === "failed") {
+    const error =
+      event.type === "session.execution.failed" &&
+      typeof data.error === "object" &&
+      data.error !== null &&
+      "message" in data.error &&
+      typeof data.error.message === "string"
+        ? data.error.message
+        : messages
+          ? [...messages].reverse().find((message) => message.type === "idle")?.error?.message ??
+            "The task failed."
+          : "The task failed.";
+    setTaskStatus(task, "error", { error, persistFn: persistTask, emitFn: emitTaskEvent });
+  } else {
+    if (messages) captureTaskResultFromMessages(task, messages);
+    setTaskStatus(task, "completed", { persistFn: persistTask, emitFn: emitTaskEvent });
+  }
+  notifyParentSession(task);
 }

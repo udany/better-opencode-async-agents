@@ -99,6 +99,9 @@ export async function executeResume(
     // Drop the previous turn's captured result so output reflects the new turn.
     task.result = undefined;
   }
+  // Until the new prompt is queued, no old idle record may complete this turn.
+  task.lastPromptMessageID = undefined;
+  task.lastCompletionCheckAt = undefined;
   task.resumeCount++;
 
   // Switching the model rides on the follow-up prompt (OpenCode has no

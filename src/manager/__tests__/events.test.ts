@@ -49,28 +49,28 @@ function makeCallbacks(task: BackgroundTask) {
 }
 
 const normalMessages = [
-  { type: "user", text: "do the work" },
+  { id: "prompt_1", type: "user", text: "do the work" },
   {
     type: "assistant",
     content: [{ type: "text", text: "done" }],
     time: { created: 1, completed: 2 },
   },
-  { type: "idle", outcome: "succeeded" },
+  { id: "idle_1", type: "idle", outcome: "succeeded" },
 ];
 
 const abortedMessages = [
-  { type: "user", text: "do the work" },
+  { id: "prompt_1", type: "user", text: "do the work" },
   {
     type: "assistant",
     content: [{ type: "text", text: "partial work" }],
     time: { created: 1, completed: 2 },
   },
-  { type: "idle", outcome: "interrupted" },
+  { id: "idle_1", type: "idle", outcome: "interrupted" },
 ];
 
 const failedMessages = [
-  { type: "user", text: "do the work" },
-  { type: "idle", outcome: "failed", error: { message: "provider error" } },
+  { id: "prompt_1", type: "user", text: "do the work" },
+  { id: "idle_1", type: "idle", outcome: "failed", error: { message: "provider error" } },
 ];
 
 describe("handleEvent", () => {
@@ -101,7 +101,7 @@ describe("handleEvent", () => {
   });
 
   test("records the error when the run failed", async () => {
-    const task = makeTask();
+    const task = makeTask({ lastPromptMessageID: "prompt_1" });
     const { calls, callbacks } = makeCallbacks(task);
 
     await handleEvent(
@@ -119,7 +119,7 @@ describe("handleEvent", () => {
   });
 
   test("marks an interrupted task cancelled on idle instead of completed", async () => {
-    const task = makeTask();
+    const task = makeTask({ lastPromptMessageID: "prompt_1" });
     const { calls, callbacks } = makeCallbacks(task);
 
     await handleEvent(
@@ -137,7 +137,7 @@ describe("handleEvent", () => {
   });
 
   test("completes a task that went idle after a normal answer", async () => {
-    const task = makeTask();
+    const task = makeTask({ lastPromptMessageID: "prompt_1" });
     const { calls, callbacks } = makeCallbacks(task);
 
     await handleEvent(
@@ -153,4 +153,50 @@ describe("handleEvent", () => {
     expect(calls.events).toEqual(["task.completed"]);
     expect(calls.notified).toEqual([task]);
   });
+
+  test("notifies exactly once when the same completion event is delivered twice", async () => {
+    const task = makeTask({ lastPromptMessageID: "prompt_1" });
+    const { calls, callbacks } = makeCallbacks(task);
+
+    await handleEvent(
+      { type: "session.idle", data: { sessionID: task.sessionID } },
+      {
+        ...callbacks,
+        getTaskMessages: async () => normalMessages,
+      }
+    );
+    await handleEvent(
+      { type: "session.idle", data: { sessionID: task.sessionID } },
+      {
+        ...callbacks,
+        getTaskMessages: async () => normalMessages,
+      }
+    );
+
+    expect(task.status).toBe("completed");
+    expect(calls.notified).toHaveLength(1);
+  });
+
+  test.each(["running", "resumed"] as const)(
+    "notifies a %s task from the terminal event without a report or history read",
+    async (status) => {
+      const task = makeTask({
+        status,
+        resumeCount: status === "resumed" ? 1 : 0,
+        lastPromptMessageID: "prompt_latest",
+      });
+      const { calls, callbacks } = makeCallbacks(task);
+
+      await handleEvent(
+        {
+          type: "session.execution.succeeded",
+          data: { sessionID: task.sessionID },
+        },
+        callbacks
+      );
+
+      expect(task.status).toBe("completed");
+      expect(calls.notified).toEqual([task]);
+    }
+  );
 });

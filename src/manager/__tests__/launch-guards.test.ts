@@ -291,7 +291,7 @@ describe("child completion", () => {
   });
 
   test("finishes when the fake child records a successful idle outcome", async () => {
-    const task = makeTask();
+    const task = makeTask({ lastPromptMessageID: "prompt_1" });
     const tasks = new Map([[task.sessionID, task]]);
 
     await pollRunningTasks(
@@ -305,6 +305,7 @@ describe("child completion", () => {
       () => [task],
       async () =>
         [
+          { type: "user", id: "prompt_1", text: "do the work" },
           { type: "assistant", content: [{ type: "text", text: "finished" }] },
           { type: "idle", outcome: "succeeded" },
         ] as never

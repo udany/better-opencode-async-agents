@@ -64,6 +64,8 @@ export interface PersistedTask {
   completedAt?: string;
   error?: string;
   result?: string;
+  /** Inbox user message ID that began the latest task turn. */
+  lastPromptMessageID?: string;
   progress?: TaskProgress;
   startedAt?: string;
   batchId?: string;
@@ -90,6 +92,10 @@ export interface BackgroundTask {
   completedAt?: string;
   resultRetrievedAt?: string;
   result?: string;
+  /** Inbox user message ID that began the latest task turn. */
+  lastPromptMessageID?: string;
+  /** Last time polling checked session history for a missed terminal event. */
+  lastCompletionCheckAt?: number;
   error?: string;
   progress?: TaskProgress;
   batchId: string;

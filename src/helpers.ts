@@ -209,6 +209,26 @@ export function lastMessageOutcome(
 }
 
 /**
+ * Reads an outcome only when the latest session message is an idle record after
+ * the prompt that started this task turn. Older idle records belong to earlier
+ * turns and must not complete a resumed task.
+ */
+export function currentRunOutcome(
+  messages: TaskMessage[],
+  promptMessageID?: string
+): "succeeded" | "failed" | "interrupted" | undefined {
+  if (!promptMessageID) return undefined;
+  const promptIndex = messages.findIndex(
+    (message) => message.id === promptMessageID && message.type === "user"
+  );
+  const lastIndex = messages.length - 1;
+  if (promptIndex < 0 || lastIndex <= promptIndex || messages[lastIndex]?.type !== "idle") {
+    return undefined;
+  }
+  return messages[lastIndex]?.outcome;
+}
+
+/**
  * True when the newest run end says the run was interrupted.
  */
 export function lastAssistantMessageWasAborted(messages: TaskMessage[]): boolean {
