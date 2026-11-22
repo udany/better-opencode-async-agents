@@ -160,36 +160,37 @@ describe("helpers", () => {
   });
 
   describe("lastAssistantMessageWasAborted", () => {
-    test("is false when the last assistant message has no error", () => {
+    test("is false when the newest run succeeded", () => {
       expect(
         lastAssistantMessageWasAborted([
-          { info: { role: "user" } },
-          { info: { role: "assistant", time: { created: 1, completed: 2 } } },
+          { type: "user", text: "hi" },
+          { type: "assistant", content: [{ type: "text", text: "ok" }] },
+          { type: "idle", outcome: "succeeded" },
         ])
       ).toBe(false);
     });
 
-    test("is true when the last assistant message was aborted", () => {
+    test("is true when the newest run was interrupted", () => {
       expect(
         lastAssistantMessageWasAborted([
-          { info: { role: "user" } },
-          { info: { role: "assistant", error: { name: "MessageAbortedError" } } },
+          { type: "user", text: "hi" },
+          { type: "idle", outcome: "interrupted" },
         ])
       ).toBe(true);
     });
 
-    test("looks at the newest assistant message, ignoring older aborted turns", () => {
+    test("looks at the newest idle message, ignoring older interrupted turns", () => {
       expect(
         lastAssistantMessageWasAborted([
-          { info: { role: "assistant", error: { name: "MessageAbortedError" } } },
-          { info: { role: "user" } },
-          { info: { role: "assistant", time: { created: 3, completed: 4 } } },
+          { type: "idle", outcome: "interrupted" },
+          { type: "user", text: "again" },
+          { type: "idle", outcome: "succeeded" },
         ])
       ).toBe(false);
     });
 
-    test("is false when there is no assistant message", () => {
-      expect(lastAssistantMessageWasAborted([{ info: { role: "user" } }])).toBe(false);
+    test("is false when there is no idle message", () => {
+      expect(lastAssistantMessageWasAborted([{ type: "user", text: "hi" }])).toBe(false);
     });
   });
 
