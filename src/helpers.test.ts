@@ -3,6 +3,7 @@ import {
   formatDuration,
   formatTaskStatus,
   getStatusIcon,
+  lastAssistantMessageWasAborted,
   shortId,
   truncateText,
   uniqueShortId,
@@ -155,6 +156,40 @@ describe("helpers", () => {
 
     test("returns correct icon for resumed", () => {
       expect(getStatusIcon("resumed")).toBe("↻");
+    });
+  });
+
+  describe("lastAssistantMessageWasAborted", () => {
+    test("is false when the last assistant message has no error", () => {
+      expect(
+        lastAssistantMessageWasAborted([
+          { info: { role: "user" } },
+          { info: { role: "assistant", time: { created: 1, completed: 2 } } },
+        ])
+      ).toBe(false);
+    });
+
+    test("is true when the last assistant message was aborted", () => {
+      expect(
+        lastAssistantMessageWasAborted([
+          { info: { role: "user" } },
+          { info: { role: "assistant", error: { name: "MessageAbortedError" } } },
+        ])
+      ).toBe(true);
+    });
+
+    test("looks at the newest assistant message, ignoring older aborted turns", () => {
+      expect(
+        lastAssistantMessageWasAborted([
+          { info: { role: "assistant", error: { name: "MessageAbortedError" } } },
+          { info: { role: "user" } },
+          { info: { role: "assistant", time: { created: 3, completed: 4 } } },
+        ])
+      ).toBe(false);
+    });
+
+    test("is false when there is no assistant message", () => {
+      expect(lastAssistantMessageWasAborted([{ info: { role: "user" } }])).toBe(false);
     });
   });
 

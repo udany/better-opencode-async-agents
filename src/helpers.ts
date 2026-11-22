@@ -192,8 +192,29 @@ export function formatTaskStatus(task: BackgroundTask): string {
 
 // Interface for getTaskMessages return type
 interface TaskMessage {
-  info?: { role?: string };
+  info?: {
+    role?: string;
+    error?: { name?: string };
+    time?: { created?: number; completed?: number };
+  };
   parts?: Array<{ type?: string; text?: string }>;
+}
+
+/**
+ * True when the newest assistant message carries OpenCode's "MessageAbortedError".
+ *
+ * That error is what OpenCode writes into the message record when a run is
+ * interrupted (ESC / session.abort), and the TUI itself reads it as "cancelled".
+ * The plugin must read the same field, because the abort also produces a plain
+ * `session.idle` event: without this check the task would be reported as completed.
+ */
+export function lastAssistantMessageWasAborted(messages: TaskMessage[]): boolean {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const message = messages[i];
+    if (message?.info?.role !== "assistant") continue;
+    return message.info.error?.name === "MessageAbortedError";
+  }
+  return false;
 }
 
 /**

@@ -13,6 +13,7 @@ import type { BackgroundTask } from "../types";
 
 export function createBackgroundList(manager: {
   getAllTasks(): BackgroundTask[];
+  getTasksForParent(parentSessionID: string): Promise<BackgroundTask[]>;
 }): ToolDefinition {
   return tool({
     description: TOOL_DESCRIPTIONS.backgroundList,
@@ -22,13 +23,12 @@ export function createBackgroundList(manager: {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     async execute(args: { status?: string }, toolContext: any) {
       try {
-        let tasks = manager.getAllTasks();
-
-        // Filter to only show tasks that are children of the current session
+        // Tasks loaded from disk are included, so a task that survived a restart is
+        // still listed instead of reading as "no tasks" and being presumed dead.
         const currentSessionID = toolContext?.sessionID;
-        if (currentSessionID) {
-          tasks = tasks.filter((t) => t.parentSessionID === currentSessionID);
-        }
+        let tasks = currentSessionID
+          ? await manager.getTasksForParent(currentSessionID)
+          : manager.getAllTasks();
 
         if (args.status) {
           tasks = tasks.filter((t) => t.status === args.status?.toLowerCase());

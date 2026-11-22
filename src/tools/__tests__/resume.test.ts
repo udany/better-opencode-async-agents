@@ -64,6 +64,24 @@ describe("resume helpers", () => {
     expect(sendResumePromptAsync).toHaveBeenCalledTimes(1);
   });
 
+  test("a task the user stopped manually can be revived", async () => {
+    const task = createMockTask({
+      status: "cancelled",
+      error: "stopped manually",
+      completedAt: new Date().toISOString(),
+    });
+    const { manager, sendResumePromptAsync } = createMockResumeManager(task);
+
+    const validation = await validateResumeTask(manager, task.sessionID);
+    expect(validation.valid).toBe(true);
+
+    const result = await executeResume(manager, task, "carry on from here", {});
+    expect(result.success).toBe(true);
+    expect(task.status).toBe("resumed");
+    expect(task.resumeCount).toBe(1);
+    expect(sendResumePromptAsync).toHaveBeenCalledTimes(1);
+  });
+
   test("resume while running sends immediately without queueing", async () => {
     const task = createMockTask({ status: "running" });
     const { manager, sendResumePromptAsync } = createMockResumeManager(task);

@@ -5,9 +5,9 @@ import {
   WAITING_FRAMES,
   WAITING_FRAME_INTERVAL,
 } from "../constants";
-import { setTaskStatus } from "../helpers";
+import { lastAssistantMessageWasAborted, setTaskStatus } from "../helpers";
 import type { BackgroundTask, OpencodeClient, TaskPhase } from "../types";
-import { captureTaskResult } from "./task-lifecycle";
+import { captureTaskResultFromMessages } from "./task-lifecycle";
 
 /**
  * FALLBACK & PROGRESS MECHANISM: Polling for task status updates.
@@ -70,7 +70,14 @@ export async function pollRunningTasks(
   getTaskMessages?: (
     sessionID: string
   ) => Promise<
-    Array<{ info?: { role?: string }; parts?: Array<{ type?: string; text?: string }> }>
+    Array<{
+      info?: {
+        role?: string;
+        error?: { name?: string };
+        time?: { created?: number; completed?: number };
+      };
+      parts?: Array<{ type?: string; text?: string }>;
+    }>
   >,
   persistTask?: (task: BackgroundTask) => void,
   emitTaskEvent?: (
@@ -138,6 +145,19 @@ export async function pollRunningTasks(
         if (getTaskMessages) {
           try {
             const messages = await getTaskMessages(task.sessionID);
+
+            // A manual stop ends in idle just like a normal finish. The aborted
+            // assistant message is the only lasting signal, so read it first.
+            if (lastAssistantMessageWasAborted(messages)) {
+              setTaskStatus(task, "cancelled", {
+                error: "stopped manually",
+                persistFn: persistTask,
+                emitFn: emitTaskEvent,
+              });
+              notifyParentSession(task);
+              continue;
+            }
+
             const hasAssistantResponse = messages.some(
               (m) =>
                 m.info?.role === "assistant" &&
@@ -145,7 +165,7 @@ export async function pollRunningTasks(
             );
 
             if (hasAssistantResponse) {
-              await captureTaskResult(task, getTaskMessages);
+              captureTaskResultFromMessages(task, messages);
               setTaskStatus(task, "completed", { persistFn: persistTask, emitFn: emitTaskEvent });
               notifyParentSession(task);
               continue;
@@ -160,7 +180,21 @@ export async function pollRunningTasks(
 
       if (sessionStatus.type === "idle") {
         if (getTaskMessages) {
-          await captureTaskResult(task, getTaskMessages);
+          try {
+            const messages = await getTaskMessages(task.sessionID);
+            if (lastAssistantMessageWasAborted(messages)) {
+              setTaskStatus(task, "cancelled", {
+                error: "stopped manually",
+                persistFn: persistTask,
+                emitFn: emitTaskEvent,
+              });
+              notifyParentSession(task);
+              continue;
+            }
+            captureTaskResultFromMessages(task, messages);
+          } catch {
+            // Leave the result unset; output falls back to lazy extraction.
+          }
         }
         setTaskStatus(task, "completed", { persistFn: persistTask, emitFn: emitTaskEvent });
         notifyParentSession(task);

@@ -1,6 +1,17 @@
 import { type SessionMessage, formatMessagesAsContext, processMessagesForFork } from "../fork";
-import { extractFinalAssistantText, parseModelRef } from "../helpers";
-import { FORK_MESSAGES, INTERACTIVE_INSTRUCTIONS, buildForkPreamble } from "../prompts";
+import {
+  extractFinalAssistantText,
+  formatModel,
+  lastAssistantMessageWasAborted,
+  parseModelRef,
+  setTaskStatus,
+} from "../helpers";
+import {
+  ERROR_MESSAGES,
+  FORK_MESSAGES,
+  INTERACTIVE_INSTRUCTIONS,
+  buildForkPreamble,
+} from "../prompts";
 import type { BackgroundTask, LaunchInput, OpencodeClient, SessionPermission } from "../types";
 
 /**
@@ -49,6 +60,151 @@ export function resolveTitlePrefix(prefix: string | undefined, fork: boolean): s
   return prefix;
 }
 
+// =============================================================================
+// Launch guards
+// =============================================================================
+
+/** How long the post-launch watchdog waits for the first message to land. */
+const PROMPT_START_TIMEOUT_MS = 12_000;
+/** Interval between watchdog checks. */
+const PROMPT_START_POLL_MS = 500;
+
+/**
+ * Lists the agents OpenCode accepts as the `agent` of a message in this project.
+ *
+ * The per-project agent list matters because a disabled or misspelled agent is NOT
+ * rejected by session.create nor by prompt_async: OpenCode answers the launch with
+ * 204 and only resolves the agent later, inside a forked fiber. When that resolution
+ * dies, the child session stays empty and the failure surfaces only in the server log
+ * ("prompt_async failed"). Checking here turns that silent death into a real error.
+ *
+ * @returns Agent names, or null when the list cannot be read — in that case the
+ *   caller must rely on `watchPromptStart` instead of blocking the launch.
+ */
+export async function listAvailableAgents(client: OpencodeClient): Promise<string[] | null> {
+  try {
+    // `app.agents` is present at runtime in current OpenCode builds; the generated
+    // SDK type may lag behind, hence the defensive shape read.
+    const api = (client as unknown as { app?: { agents?: () => Promise<unknown> } }).app;
+    if (typeof api?.agents !== "function") return null;
+
+    const result = await api.agents();
+    const data = Array.isArray(result)
+      ? result
+      : ((result as { data?: unknown } | undefined)?.data as unknown);
+
+    if (!Array.isArray(data)) return null;
+
+    const names = data
+      .map((entry) => (entry as { name?: unknown } | null)?.name)
+      .filter((name): name is string => typeof name === "string" && name.trim().length > 0);
+
+    return names.length > 0 ? names : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Best-effort check of whether a session is currently working.
+ * OpenCode only reports non-idle sessions in `session.status()`, so an absent entry
+ * means idle.
+ */
+async function isSessionBusy(sessionID: string, client: OpencodeClient): Promise<boolean> {
+  try {
+    const result = await client.session.status();
+    const all = (result.data ?? {}) as Record<string, { type?: string } | undefined>;
+    const entry = all[sessionID];
+    if (!entry) return false;
+    return entry.type !== "idle";
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Watches a freshly launched task for the "session created, prompt never landed"
+ * failure mode — the one that leaves a child session empty and the task stuck as
+ * "running" forever.
+ *
+ * Why this exists: OpenCode 1.19+ accepts prompt_async with 204 and resolves the
+ * agent and the model *after* answering, inside a forked fiber. A rejection there
+ * (unknown/disabled agent, unknown model) never reaches the caller's promise, so
+ * `.catch()` on promptAsync is dead code for this class of failure. The only visible
+ * signal is the absence of messages.
+ *
+ * The watchdog waits up to `timeoutMs` for the first message. If none appears and the
+ * session never becomes busy, the task is marked as failed and the parent is notified.
+ */
+export async function watchPromptStart(
+  task: BackgroundTask,
+  client: OpencodeClient,
+  hooks: {
+    notifyParentSession: (task: BackgroundTask) => void;
+    emitTaskEvent?: (
+      eventType: "task.completed" | "task.error" | "task.cancelled",
+      task: BackgroundTask
+    ) => void;
+    persistTask?: (task: BackgroundTask) => Promise<void>;
+  },
+  options?: { timeoutMs?: number; pollMs?: number }
+): Promise<void> {
+  const timeoutMs = options?.timeoutMs ?? PROMPT_START_TIMEOUT_MS;
+  const pollMs = options?.pollMs ?? PROMPT_START_POLL_MS;
+  const deadline = Date.now() + timeoutMs;
+
+  /**
+   * "started" — at least one message landed (the prompt was accepted).
+   * "empty"   — the session exists and holds no messages.
+   * "gone"    — the session was deleted right after being created.
+   * "unknown" — the session cannot be read for another reason; do not judge.
+   */
+  type PromptState = "started" | "empty" | "gone" | "unknown";
+
+  const readState = async (): Promise<PromptState> => {
+    try {
+      const messages = await getTaskMessages(task.sessionID, client);
+      return messages.length > 0 ? "started" : "empty";
+    } catch (error) {
+      const text = error instanceof Error ? error.message : String(error);
+      return /not found|não encontrad/i.test(text) ? "gone" : "unknown";
+    }
+  };
+
+  const fail = (reason: string): void => {
+    setTaskStatus(task, "error", {
+      error: reason,
+      persistFn: (t) => void hooks.persistTask?.(t),
+      emitFn: hooks.emitTaskEvent,
+    });
+    hooks.notifyParentSession(task);
+  };
+
+  const neverStarted = () =>
+    ERROR_MESSAGES.promptNeverStarted(task.agent, task.model ? formatModel(task.model) : undefined);
+
+  while (Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, pollMs));
+
+    // Finished, cancelled or resumed meanwhile — completion paths own it now.
+    if (task.status !== "running") return;
+
+    const state = await readState();
+    if (state === "started" || state === "unknown") return;
+    if (state === "gone") return fail(ERROR_MESSAGES.promptSessionGone(task.agent));
+    if (await isSessionBusy(task.sessionID, client)) return;
+  }
+
+  if (task.status !== "running") return;
+
+  const finalState = await readState();
+  if (finalState === "started" || finalState === "unknown") return;
+  if (finalState === "gone") return fail(ERROR_MESSAGES.promptSessionGone(task.agent));
+  if (await isSessionBusy(task.sessionID, client)) return;
+
+  fail(neverStarted());
+}
+
 export async function launchTask(
   input: LaunchInput,
   tasks: Map<string, BackgroundTask>,
@@ -57,11 +213,21 @@ export async function launchTask(
   setOriginalParentSessionID: (sessionID: string | null) => void,
   startPolling: () => void,
   notifyParentSession: (task: BackgroundTask) => void,
-  emitTaskEvent?: (eventType: "task.error", task: BackgroundTask) => void,
+  emitTaskEvent?: (
+    eventType: "task.completed" | "task.error" | "task.cancelled",
+    task: BackgroundTask
+  ) => void,
   persistTask?: (task: BackgroundTask) => Promise<void>
 ): Promise<BackgroundTask> {
   if (!input.agent || input.agent.trim() === "") {
     throw new Error("Agent parameter is required");
+  }
+
+  // Fail fast on an agent this project cannot launch. Without this, the session is
+  // created and then dies silently inside prompt_async (see watchPromptStart).
+  const availableAgents = await listAvailableAgents(client);
+  if (availableAgents && !availableAgents.includes(input.agent)) {
+    throw new Error(ERROR_MESSAGES.agentUnavailable(input.agent, availableAgents));
   }
 
   // Session title prefix. The caller (the launching agent) decides whether and
@@ -267,6 +433,11 @@ export async function launchTask(
       }
     });
 
+  // The rejection above only fires for transport-level errors. Agent/model
+  // rejections happen inside the server after the 204, so watch for the first
+  // message landing and fail the task if it never does.
+  void watchPromptStart(task, client, { notifyParentSession, emitTaskEvent, persistTask });
+
   return task;
 }
 
@@ -306,7 +477,11 @@ export async function getTaskMessages(
   client: OpencodeClient
 ): Promise<
   Array<{
-    info?: { role?: string };
+    info?: {
+      role?: string;
+      error?: { name?: string };
+      time?: { created?: number; completed?: number };
+    };
     parts?: Array<{ type?: string; text?: string }>;
   }>
 > {
@@ -320,9 +495,26 @@ export async function getTaskMessages(
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   return ((messagesResult as any).data ?? messagesResult) as Array<{
-    info?: { role?: string };
+    info?: {
+      role?: string;
+      error?: { name?: string };
+      time?: { created?: number; completed?: number };
+    };
     parts?: Array<{ type?: string; text?: string }>;
   }>;
+}
+
+/**
+ * Stores the final assistant text of an already-fetched message list on the task.
+ * Split out from `captureTaskResult` so callers that had to fetch the messages anyway
+ * (to decide whether the run was aborted) do not fetch them a second time.
+ */
+export function captureTaskResultFromMessages(
+  task: BackgroundTask,
+  messages: Array<{ info?: { role?: string }; parts?: Array<{ type?: string; text?: string }> }>
+): void {
+  const text = extractFinalAssistantText(messages);
+  if (text) task.result = text;
 }
 
 /**
@@ -339,8 +531,7 @@ export async function captureTaskResult(
 ): Promise<void> {
   try {
     const messages = await getMessages(task.sessionID);
-    const text = extractFinalAssistantText(messages);
-    if (text) task.result = text;
+    captureTaskResultFromMessages(task, messages);
   } catch {
     // Leave task.result unset; formatTaskResult will fall back to lazy extraction.
   }
@@ -367,7 +558,14 @@ export async function checkAndUpdateTaskStatus(
   getTaskMessages?: (
     sessionID: string
   ) => Promise<
-    Array<{ info?: { role?: string }; parts?: Array<{ type?: string; text?: string }> }>
+    Array<{
+      info?: {
+        role?: string;
+        error?: { name?: string };
+        time?: { created?: number; completed?: number };
+      };
+      parts?: Array<{ type?: string; text?: string }>;
+    }>
   >,
   emitTaskEvent?: (
     eventType: "task.completed" | "task.error" | "task.cancelled",
@@ -398,12 +596,38 @@ export async function checkAndUpdateTaskStatus(
     return task;
   };
 
+  /**
+   * A manual stop ends in idle exactly like a normal finish. The aborted assistant
+   * message is the only lasting signal, so an idle session must be inspected before
+   * it can be called complete.
+   */
+  const cancelIfAborted = async (): Promise<boolean> => {
+    if (!getTaskMessages) return false;
+    try {
+      const messages = await getTaskMessages(task.sessionID);
+      if (!lastAssistantMessageWasAborted(messages)) return false;
+
+      task.status = "cancelled";
+      task.error = "stopped manually";
+      task.completedAt = new Date().toISOString();
+      emitTaskEvent?.("task.cancelled", task);
+      await persistTask?.(task);
+      if (!skipNotification) {
+        notifyParentSession(task);
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
   try {
     const statusResult = await client.session.status();
     const allStatuses = (statusResult.data ?? {}) as Record<string, { type: string }>;
     const sessionStatus = allStatuses[task.sessionID];
 
     if (sessionStatus?.type === "idle") {
+      if (await cancelIfAborted()) return task;
       return completeTask();
     }
 
@@ -412,6 +636,18 @@ export async function checkAndUpdateTaskStatus(
     if (!sessionStatus && getTaskMessages) {
       try {
         const messages = await getTaskMessages(task.sessionID);
+        if (lastAssistantMessageWasAborted(messages)) {
+          task.status = "cancelled";
+          task.error = "stopped manually";
+          task.completedAt = new Date().toISOString();
+          emitTaskEvent?.("task.cancelled", task);
+          await persistTask?.(task);
+          if (!skipNotification) {
+            notifyParentSession(task);
+          }
+          return task;
+        }
+
         const hasAssistantResponse = messages.some(
           (m) =>
             m.info?.role === "assistant" &&

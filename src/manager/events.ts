@@ -1,6 +1,6 @@
-import { setTaskStatus } from "../helpers";
+import { lastAssistantMessageWasAborted, setTaskStatus } from "../helpers";
 import type { BackgroundTask } from "../types";
-import { captureTaskResult } from "./task-lifecycle";
+import { captureTaskResult, captureTaskResultFromMessages } from "./task-lifecycle";
 
 // =============================================================================
 // Event Handling Functions
@@ -58,36 +58,29 @@ export async function handleEvent(
       eventType: "task.completed" | "task.error" | "task.cancelled",
       task: BackgroundTask
     ) => void;
-    getTaskMessages?: (
-      sessionID: string
-    ) => Promise<Array<{ info?: { role?: string }; parts?: Array<{ type?: string; text?: string }> }>>;
+    getTaskMessages?: (sessionID: string) => Promise<
+      Array<{
+        info?: {
+          role?: string;
+          error?: { name?: string };
+          time?: { created?: number; completed?: number };
+        };
+        parts?: Array<{ type?: string; text?: string }>;
+      }>
+    >;
   }
 ): Promise<void> {
   const { clearAllTasks, getTasksArray, notifyParentSession, persistTask, emitTaskEvent, getTaskMessages } =
     callbacks;
   const props = event.properties;
 
-  // Clear on session.new, session.switch, prompt.clear, or session.interrupt (ESC key)
-  if (event.type === "tui.command.execute") {
-    const command = props?.command as string | undefined;
-    if (
-      command === "session.new" ||
-      command === "session.switch" ||
-      command === "session.select" ||
-      command === "prompt.clear" ||
-      command === "session.interrupt"
-    ) {
-      clearAllTasks();
-      return;
-    }
-  }
-
-  // NOTE: we deliberately do NOT clear tasks on `session.created`. That event fires
-  // for EVERY session creation — including the sessions this plugin creates for each
-  // bgagent_task launch — so clearing here would wipe (and abort) our own just-launched
-  // tasks from memory, orphaning them: they keep running to completion but their
-  // `session.idle` handler finds no task and never notifies the parent. Orphan cleanup
-  // is already handled by the poll loop (which clears tasks whose parent session is gone).
+  // NOTE: task bookkeeping is deliberately NOT tied to TUI key commands
+  // (session.new / session.switch / session.select / prompt.clear / session.interrupt).
+  // Those fire when the user looks at or leaves a conversation, and clearing on them
+  // aborted every background task and then dropped it from memory, so `bgagent_list`
+  // showed nothing even though the task's session still existed. A task whose session
+  // is aborted is handled below by `session.error`; orphan cleanup belongs to the poll
+  // loop (parent session gone) and to `session.deleted`.
 
   // Clear if parent session is deleted
   if (event.type === "session.deleted") {
@@ -115,6 +108,29 @@ export async function handleEvent(
     return;
   }
 
+  // A manually interrupted run (ESC / session.abort) emits `session.error` with
+  // MessageAbortedError. It is a cancellation, not a completion — record the reason so
+  // the notification tells the parent it was stopped instead of "finished".
+  if (event.type === "session.error") {
+    const sessionID = props?.sessionID as string | undefined;
+    if (!sessionID) return;
+
+    const task = getTasksArray().find((t) => t.sessionID === sessionID);
+    if (!task) return;
+    if (task.status !== "running" && task.status !== "resumed") return;
+
+    const error = props?.error as { name?: string } | undefined;
+    if (error?.name !== "MessageAbortedError") return;
+
+    setTaskStatus(task, "cancelled", {
+      error: "stopped manually",
+      persistFn: persistTask,
+      emitFn: emitTaskEvent,
+    });
+    notifyParentSession(task);
+    return;
+  }
+
   if (event.type === "session.idle") {
     const sessionID = props?.sessionID as string | undefined;
     if (!sessionID) return;
@@ -132,9 +148,27 @@ export async function handleEvent(
     // completion signal.
     if (task.status !== "running" && task.status !== "resumed") return;
 
-    // Capture the result BEFORE persisting, so the stored result is complete.
+    // An abort also ends in `session.idle`. Check the messages first: the aborted
+    // assistant message carries MessageAbortedError, and event order is not guaranteed
+    // (idle may arrive before session.error).
     if (getTaskMessages) {
-      await captureTaskResult(task, getTaskMessages);
+      try {
+        const messages = await getTaskMessages(task.sessionID);
+        if (lastAssistantMessageWasAborted(messages)) {
+          setTaskStatus(task, "cancelled", {
+            error: "stopped manually",
+            persistFn: persistTask,
+            emitFn: emitTaskEvent,
+          });
+          notifyParentSession(task);
+          return;
+        }
+        // Capture the result from these messages so we do not fetch them twice.
+        captureTaskResultFromMessages(task, messages);
+      } catch {
+        // Fall back to the normal capture path below.
+        await captureTaskResult(task, getTaskMessages);
+      }
     }
     setTaskStatus(task, "completed", { persistFn: persistTask, emitFn: emitTaskEvent });
     // Trigger notification immediately on event-based completion

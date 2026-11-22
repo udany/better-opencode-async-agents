@@ -250,6 +250,7 @@ export function notifyParentSession(
     (t) => t.status === "completed" || t.status === "error" || t.status === "cancelled"
   ).length;
   const runningTasks = batchTasks.filter((t) => t.status === "running").length;
+  const stoppedManually = task.status === "cancelled" && task.error === "stopped manually";
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const tuiClient = client as any;
@@ -264,7 +265,7 @@ export function notifyParentSession(
       .showToast({
         body: {
           title: toastTitle,
-          message: `Task "${task.description}" finished in ${duration}. Batch: ${completedTasks}/${totalTasks} complete, ${runningTasks} still running.`,
+          message: `Task "${task.description}" ${stoppedManually ? "was stopped" : "finished"} in ${duration}. Batch: ${completedTasks}/${totalTasks} complete, ${runningTasks} still running.`,
           variant: task.status === "completed" ? "success" : "error",
           duration: 5000,
         },
@@ -273,8 +274,9 @@ export function notifyParentSession(
   }
 
   // Build visible message
-  const visibleStatus =
-    task.status === "completed"
+  const visibleStatus = stoppedManually
+    ? NOTIFICATION_MESSAGES.visibleTaskStopped(task.description, duration)
+    : task.status === "completed"
       ? NOTIFICATION_MESSAGES.visibleTaskCompleted(task.description, duration)
       : task.status === "error"
         ? NOTIFICATION_MESSAGES.visibleTaskFailed(task.description, duration)
@@ -289,6 +291,8 @@ export function notifyParentSession(
   let hiddenHint: string;
   if (task.status === "error") {
     hiddenHint = SYSTEM_HINT_MESSAGES.errorHint(taskShortId, task.error || "Unknown error");
+  } else if (stoppedManually) {
+    hiddenHint = SYSTEM_HINT_MESSAGES.stoppedHint(taskShortId);
   } else if (runningTasks > 0) {
     hiddenHint = SYSTEM_HINT_MESSAGES.runningTasksHint(taskShortId);
   } else {

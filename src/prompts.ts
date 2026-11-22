@@ -194,6 +194,30 @@ export const ERROR_MESSAGES = {
   // Launch validation errors
   agentRequired: "Agent parameter is required. Specify which agent to use.",
   promptRequired: "Prompt is required when resuming a task",
+  /**
+   * The agent name does not exist (or is disabled) in this project. OpenCode answers
+   * session.create fine and only rejects the agent later, inside prompt_async, where
+   * the failure is swallowed (204 + "prompt_async failed" in the server log) and the
+   * child session is left empty. Validating up front turns that silent death into a
+   * tool result the orchestrator can act on.
+   */
+  agentUnavailable: (agent: string, available: string[]) =>
+    `Agent "${agent}" is not available in this project, so the child session would be created and left empty. Available agents: ${
+      available.length > 0 ? available.join(", ") : "(none reported)"
+    }. Agents disabled in opencode.json cannot be launched — if this project disables the built-in build/plan/general/explore agents, use an enabled one (e.g. the project's primary agent).`,
+
+  /**
+   * Watchdog result: the session exists but no message ever landed. Same root cause
+   * as agentUnavailable, but caught after the fact — it also covers a rejected model.
+   */
+  promptNeverStarted: (agent: string, model?: string) =>
+    `The session was created but the agent never received the prompt: no message appeared and OpenCode reported no error to the caller (look for "prompt_async failed" in the server log). The agent "${agent}"${
+      model ? ` or the model ${model}` : ""
+    } was most likely rejected. The task is marked as failed instead of hanging as "running".`,
+
+  /** Watchdog result: the child session was deleted right after being created. */
+  promptSessionGone: (agent: string) =>
+    `The child session disappeared immediately after being created, so the agent "${agent}" never ran. The task is marked as failed instead of hanging as "running".`,
 
   // Generic errors
   launchFailed: (message: string) => `Failed to launch background task: ${message}`,
@@ -299,6 +323,14 @@ export const NOTIFICATION_MESSAGES = {
   visibleTaskCancelled: (description: string, duration: string) =>
     `⊘ **Agent "${description}" cancelled after ${duration}.**`,
 
+  /**
+   * Used when the user interrupted the run (ESC / session.abort) instead of the
+   * orchestrator cancelling it. Says plainly that the agent did not finish, because an
+   * aborted run otherwise reaches the parent looking like a normal completion.
+   */
+  visibleTaskStopped: (description: string, duration: string) =>
+    `⊘ **Agent "${description}" was stopped manually after ${duration} and did not finish.**`,
+
   visibleResumeCompleted: (resumeCount: number, duration: string) =>
     `✓ **Resume #${resumeCount} completed in ${duration}.**`,
 
@@ -327,6 +359,14 @@ Use bgagent_output tools to see agent responses.`,
   errorHint: (taskId: string, errorMessage: string) =>
     `Task failed: ${errorMessage}
 Use bgagent_output(task_id="${taskId}") for details.`,
+
+  /**
+   * A manual stop is not a completion. The parent must not read the partial output as
+   * the agent's finished result, so the hint says it was stopped and how to continue.
+   */
+  stoppedHint: (taskId: string) =>
+    `The user stopped this agent before it finished. Do not treat its partial output as a completed result.
+Inspect what it had done with bgagent_output(task_id="${taskId}"), or continue the work with bgagent_task(resume="${taskId}", prompt="...").`,
 
   resumeHint: (taskId: string) => `Use bgagent_output(task_id="${taskId}") for full response.`,
 };

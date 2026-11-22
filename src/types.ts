@@ -53,6 +53,9 @@ export interface PersistedTask {
   description: string;
   agent: string;
   parentSessionID: string;
+  /** Agent that owns the parent session, used to address completion notifications
+   *  after the task is reloaded from disk. Older records do not carry it. */
+  parentAgent?: string;
   createdAt: string;
   status: BackgroundTaskStatus;
   resumeCount?: number;

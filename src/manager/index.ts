@@ -20,6 +20,7 @@ import { pollRunningTasks, startPolling, stopPolling, updateTaskProgress } from 
 import {
   cancelTask,
   captureTaskResult,
+  captureTaskResultFromMessages,
   checkAndUpdateTaskStatus,
   checkSessionExists,
   clearAllTasks,
@@ -39,6 +40,33 @@ export type TaskEventType =
   | "task.error"
   | "task.cancelled";
 export type TaskEventCallback = (eventType: TaskEventType, task: BackgroundTask) => void;
+
+/**
+ * Rebuilds the in-memory task shape from a persisted record.
+ * Fields that were never persisted stay empty; the fields a reloaded task needs to be
+ * listed, resumed and to notify its parent (parentAgent, batchId, startedAt) survive.
+ */
+function reconstructTask(sessionID: string, persisted: PersistedTask): BackgroundTask {
+  return {
+    sessionID,
+    parentSessionID: persisted.parentSessionID,
+    parentMessageID: "",
+    parentAgent: persisted.parentAgent ?? "",
+    description: persisted.description,
+    prompt: "",
+    agent: persisted.agent,
+    status: persisted.status,
+    startedAt: persisted.startedAt ?? persisted.createdAt,
+    completedAt: persisted.completedAt,
+    error: persisted.error,
+    result: persisted.result,
+    batchId: persisted.batchId ?? "",
+    resumeCount: persisted.resumeCount ?? 0,
+    isForked: persisted.isForked ?? false,
+    kind: persisted.kind ?? "autonomous",
+    model: persisted.model,
+  };
+}
 
 /**
  * BackgroundManager class for managing background agent tasks.
@@ -142,6 +170,7 @@ export class BackgroundManager {
       description: task.description,
       agent: task.agent,
       parentSessionID: task.parentSessionID,
+      parentAgent: task.parentAgent,
       createdAt: task.startedAt,
       status: task.status,
       resumeCount: task.resumeCount,
@@ -169,7 +198,11 @@ export class BackgroundManager {
     await cancelTask(taskId, this.tasks, this.client);
     // Emit cancelled event if task was found and cancelled
     if (task) {
+      // The cancelled state must outlive this process: without persisting it, a task
+      // stopped just before a restart came back as "running" and looked dead-but-listed.
+      await this.persistTask(task);
       this.emitTaskEvent("task.cancelled", task);
+      this.notifyParentSession(task);
     }
   }
 
@@ -321,25 +354,7 @@ export class BackgroundManager {
     try {
       const persisted = await getPersistedTask(id);
       if (persisted) {
-        // Reconstruct a minimal BackgroundTask from persisted data
-        // Note: Some fields won't be available (prompt, parentMessageID, etc.)
-        const task: BackgroundTask = {
-          sessionID: id,
-          parentSessionID: persisted.parentSessionID,
-          parentMessageID: "", // Not persisted
-          parentAgent: "", // Not persisted
-          description: persisted.description,
-          prompt: "", // Not persisted
-          agent: persisted.agent,
-          status: persisted.status,
-          startedAt: persisted.createdAt,
-          batchId: "", // Not persisted
-          resumeCount: persisted.resumeCount ?? 0,
-          isForked: persisted.isForked ?? false,
-          kind: persisted.kind ?? "autonomous",
-          result: persisted.result,
-          model: persisted.model,
-        };
+        const task = reconstructTask(id, persisted);
         // Add to memory cache
         this.tasks.set(id, task);
         return task;
@@ -349,6 +364,80 @@ export class BackgroundManager {
     }
 
     return undefined;
+  }
+
+  /**
+   * Lists the tasks whose parent is `parentSessionID`, including tasks that exist only
+   * on disk.
+   *
+   * Why disk is read: the task map is process memory, so after an OpenCode restart a
+   * task that is still resumable is invisible to `bgagent_list` — the orchestrator then
+   * reads "no tasks" as "the agent died". Records are loaded on demand (not at startup)
+   * so one instance never holds tasks that belong to another project; the task file is
+   * shared per user.
+   *
+   * A persisted task that says "running" cannot be running in this process: it predates
+   * the restart or was dropped from memory. Its status is rebuilt from the session's own
+   * messages so the list reports what actually happened.
+   */
+  async getTasksForParent(parentSessionID: string): Promise<BackgroundTask[]> {
+    const known = new Set(this.tasks.keys());
+    try {
+      const persisted = await loadTasks();
+      for (const [sessionID, record] of Object.entries(persisted)) {
+        if (known.has(sessionID) || record.parentSessionID !== parentSessionID) continue;
+        const task = reconstructTask(sessionID, record);
+        if (task.status === "running" || task.status === "resumed") {
+          await this.reconcileLoadedTask(task);
+        }
+        this.tasks.set(sessionID, task);
+      }
+    } catch {
+      // Disk is best-effort; tasks already in memory are still returned.
+    }
+    return this.getAllTasks().filter((t) => t.parentSessionID === parentSessionID);
+  }
+
+  /**
+   * Rebuilds the status of a task loaded from disk from the session's own messages.
+   *
+   * Only called for a task that is not in memory, so it cannot be judged by the live
+   * event/poll paths. A trailing user message means a turn was injected and may still
+   * be in flight, so the task is left running; otherwise the last message decides:
+   * aborted → cancelled (the user stopped it), completed → completed with its text as
+   * the result, and an assistant message that is still streaming leaves it running.
+   */
+  private async reconcileLoadedTask(task: BackgroundTask): Promise<void> {
+    try {
+      const messages = await this.getTaskMessages(task.sessionID);
+      const last = messages[messages.length - 1];
+
+      if (!last) {
+        task.status = "cancelled";
+        task.error = "The run produced no output and did not survive the restart.";
+      } else if (last.info?.role === "user") {
+        return;
+      } else if (last.info?.role !== "assistant") {
+        return;
+      } else if (last.info.error?.name === "MessageAbortedError") {
+        task.status = "cancelled";
+        task.error = "stopped manually";
+      } else if (last.info.time?.completed) {
+        task.status = "completed";
+        captureTaskResultFromMessages(task, messages);
+      } else {
+        return;
+      }
+
+      task.completedAt = task.completedAt ?? new Date().toISOString();
+      await this.persistTask(task);
+    } catch {
+      // The session cannot be read: it was deleted, so the task cannot be running.
+      task.status = "error";
+      task.error = "The task's session could not be read after the OpenCode restart.";
+      task.completedAt = task.completedAt ?? new Date().toISOString();
+      await this.persistTask(task);
+    }
   }
 
   getAllTasks(): BackgroundTask[] {
@@ -364,7 +453,11 @@ export class BackgroundManager {
 
   async getTaskMessages(sessionID: string): Promise<
     Array<{
-      info?: { role?: string };
+      info?: {
+        role?: string;
+        error?: { name?: string };
+        time?: { created?: number; completed?: number };
+      };
       parts?: Array<{ type?: string; text?: string }>;
     }>
   > {
