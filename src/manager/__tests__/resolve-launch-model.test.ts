@@ -26,7 +26,7 @@ describe("resolveLaunchModel", () => {
     const client = {
       session: {
         get: async () => ({
-          data: { model: { providerID: "openrouter", id: "deepseek/deepseek-v4-pro" } },
+          model: { providerID: "openrouter", id: "deepseek/deepseek-v4-pro" },
         }),
       },
     };
@@ -35,7 +35,7 @@ describe("resolveLaunchModel", () => {
   });
 
   test("returns undefined when the parent has no model", async () => {
-    const client = { session: { get: async () => ({ data: { model: null } }) } };
+    const client = { session: { get: async () => ({ model: null }) } };
     const model = await resolveLaunchModel(client as never, { parentSessionID: "ses_parent" });
     expect(model).toBeUndefined();
   });
