@@ -56,8 +56,15 @@ export function filterMessages(messages: TaskMessage[], filter: MessageFilter): 
       .map((part) => part.text ?? "")
       .filter((part) => part.length > 0)
       .join("\n");
+    const limitedThinking =
+      typeof filter.thinkingMaxChars === "number"
+        ? thinkingText.slice(0, Math.max(0, filter.thinkingMaxChars))
+        : thinkingText;
 
-    if (!text && !thinkingText && tools.length === 0) continue;
+    if (!text && !limitedThinking && tools.length === 0) continue;
+
+    const firstPart = isAssistant ? message.content?.[0]?.type : undefined;
+    const type = firstPart === "reasoning" ? "thinking" : (firstPart ?? "text");
 
     const visibleTools = includeToolResults
       ? tools
@@ -66,9 +73,9 @@ export function filterMessages(messages: TaskMessage[], filter: MessageFilter): 
     filtered.push({
       id: message.id ?? "message",
       role: isAssistant ? "assistant" : message.type ?? "user",
-      type: message.type ?? "text",
-      content: text || thinkingText,
-      thinking: thinkingText || undefined,
+      type,
+      content: text || limitedThinking,
+      thinking: limitedThinking || undefined,
       toolCalls: visibleTools.length > 0 ? visibleTools : undefined,
       timestamp:
         typeof message.time?.created === "number"
