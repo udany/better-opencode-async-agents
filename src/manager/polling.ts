@@ -149,14 +149,6 @@ export async function pollRunningTasks(
         continue;
       }
 
-      const last = messages[messages.length - 1];
-      if (last?.type === "assistant" && typeof last.time?.completed === "number") {
-        captureTaskResultFromMessages(task, messages);
-        setTaskStatus(task, "completed", { persistFn: persistTask, emitFn: emitTaskEvent });
-        notifyParentSession(task);
-        continue;
-      }
-
       await updateTaskProgress(task);
     }
 

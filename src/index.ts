@@ -19,19 +19,7 @@ import {
 // Re-export types for consumers
 export type { BackgroundTask, BackgroundTaskStatus, TaskProgress, LaunchInput } from "./types";
 
-// Tools a spawned agent must not call by default: orchestration tools would let
-// a child launch more children or clear the parent's task list. `bgagent_report`
-// is the child -> parent channel and stays available. Interactive tasks may also
-// rename their own session and finish themselves.
-const BLOCKED_IN_CHILD = [
-  "bgagent_task",
-  "bgagent_output",
-  "bgagent_cancel",
-  "bgagent_list",
-  "bgagent_clear",
-  "bgagent_steer",
-  "bgagent_progress",
-] as const;
+import { BGAGENT_CHILD_BLOCKED } from "./constants";
 
 /**
  * OpenCode Background Agent Plugin
@@ -77,11 +65,13 @@ export default Plugin.define({
     // Restrict orchestration tools inside a task's own session. V2 has no
     // per-prompt `tools` map, so the context hook removes them from the model
     // request instead. The parent session is not a task and keeps every tool.
-    await ctx.session.hook("context", (event) => {
-      const task = manager.getTask(event.sessionID);
+    await ctx.session.hook("context", async (event) => {
+      // A moved child may be handled by a new manager. Rehydrate its policy
+      // from the session-ID keyed task record instead of the previous cwd.
+      const task = await manager.getTaskWithFallback(event.sessionID);
       if (!task) return;
 
-      for (const name of BLOCKED_IN_CHILD) {
+      for (const name of BGAGENT_CHILD_BLOCKED) {
         delete event.tools[name];
       }
 

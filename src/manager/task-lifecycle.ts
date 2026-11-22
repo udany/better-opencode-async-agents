@@ -89,11 +89,11 @@ export async function listAvailableAgents(ctx: OpencodeClient): Promise<string[]
     const data = Array.isArray(result) ? result : result.data;
     if (!Array.isArray(data)) return null;
 
-    const names = data
-      .map((entry) => (entry as { name?: unknown } | null)?.name)
-      .filter((name): name is string => typeof name === "string" && name.trim().length > 0);
+    const ids = data
+      .map((entry) => (entry as { id?: unknown } | null)?.id)
+      .filter((id): id is string => typeof id === "string" && id.trim().length > 0);
 
-    return names.length > 0 ? names : null;
+    return ids.length > 0 ? ids : null;
   } catch {
     return null;
   }
@@ -211,9 +211,18 @@ export async function launchTask(
 
   // Fail fast on an agent this project cannot launch. Without this, the session is
   // created and then dies silently inside prompt_async (see watchPromptStart).
+  // V2 exposes agent IDs (`build`) and display names (`Build`); the session API
+  // takes the ID, so resolve the caller's spelling to the ID first.
   const availableAgents = await listAvailableAgents(ctx);
-  if (availableAgents && !availableAgents.includes(input.agent)) {
-    throw new Error(ERROR_MESSAGES.agentUnavailable(input.agent, availableAgents));
+  let agentID = input.agent;
+  if (availableAgents) {
+    const match = availableAgents.find(
+      (id) => id.toLowerCase() === input.agent.toLowerCase()
+    );
+    if (!match) {
+      throw new Error(ERROR_MESSAGES.agentUnavailable(input.agent, availableAgents));
+    }
+    agentID = match;
   }
 
   // Session title prefix. The caller (the launching agent) decides whether and
@@ -230,7 +239,7 @@ export async function launchTask(
   try {
     const created = await ctx.session.create({
       title: `${titlePrefix}${input.description}`,
-      agent: input.agent,
+      agent: agentID,
       ...(launchModel
         ? { model: { providerID: launchModel.providerID, id: launchModel.modelID } }
         : {}),
@@ -275,7 +284,7 @@ export async function launchTask(
     parentAgent: input.parentAgent,
     description: input.description,
     prompt: input.prompt,
-    agent: input.agent,
+    agent: agentID,
     status: "running",
     startedAt: new Date().toISOString(),
     batchId,
@@ -360,9 +369,9 @@ export async function cancelTask(
     throw new Error(`Task not found: ${taskId}`);
   }
 
-  if (task.status !== "running") {
+  if (task.status !== "running" && task.status !== "resumed") {
     throw new Error(
-      `Cannot cancel task: current status is "${task.status}". Only running tasks can be cancelled.`
+      `Cannot cancel task: current status is "${task.status}". Only active tasks can be cancelled.`
     );
   }
 
@@ -490,15 +499,8 @@ export async function checkAndUpdateTaskStatus(
     return finish("completed");
   }
 
-  // No idle marker yet. A finished assistant turn is the only other signal that
-  // the run produced an answer, so treat it as complete rather than waiting for
-  // an event that may have been missed.
-  const last = messages[messages.length - 1];
-  if (last?.type === "assistant" && typeof last.time?.completed === "number") {
-    await captureTaskResult(task, getTaskMessages);
-    return finish("completed");
-  }
-
+  // A completed assistant message can be a tool-call step in the agent loop.
+  // Only the explicit idle outcome says the child run has ended.
   return task;
 }
 

@@ -31,7 +31,7 @@ describe("task-lifecycle", () => {
       );
     });
 
-    test("throws error when task is not running", async () => {
+    test("throws error when task is terminal", async () => {
       const task = createMockTask({ status: "completed" });
       const tasks = new Map<string, BackgroundTask>([[task.sessionID, task]]);
       const mockClient = {
@@ -43,8 +43,8 @@ describe("task-lifecycle", () => {
       );
     });
 
-    test("cancels running task successfully", async () => {
-      const task = createMockTask({ status: "running" });
+    test.each(["running", "resumed"] as const)("cancels %s task successfully", async (status) => {
+      const task = createMockTask({ status });
       const tasks = new Map<string, BackgroundTask>([[task.sessionID, task]]);
       const interruptMock = mock(() => Promise.resolve());
       const mockClient = {

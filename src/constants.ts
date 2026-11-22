@@ -139,6 +139,17 @@ export const DISCOVERY_TIMEOUT_MS = 3000;
  * permission list (which only records DENY entries), which bgagent tools the child
  * is actually allowed to call.
  */
+export const BGAGENT_CHILD_BLOCKED = [
+  "bgagent_task",
+  "bgagent_output",
+  "bgagent_cancel",
+  "bgagent_list",
+  "bgagent_clear",
+  "bgagent_steer",
+  "bgagent_progress",
+] as const;
+
+/** Tools a spawned agent may call: the full list minus the orchestration set. */
 export const BGAGENT_TOOL_NAMES = [
   "bgagent_task",
   "bgagent_output",

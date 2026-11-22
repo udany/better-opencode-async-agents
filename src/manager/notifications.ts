@@ -32,7 +32,8 @@ export function notifyParentSession(
   task: BackgroundTask,
   ctx: OpencodeClient,
   _directory: string,
-  getTasksArray: () => BackgroundTask[]
+  getTasksArray: () => BackgroundTask[],
+  note?: string
 ): void {
   // --- DEDUPLICATION GUARD START ---
   const kind: NotifyKind =
@@ -92,7 +93,8 @@ export function notifyParentSession(
   const progressLine = NOTIFICATION_MESSAGES.taskProgressLine(completedTasks, totalTasks);
   const devIndicator =
     process.env.SUPERAGENTS_DEBUG === "1" ? ` ${NOTIFICATION_MESSAGES.devHintIndicator}` : "";
-  const visibleMessage = `${visibleStatus}\n${progressLine}${devIndicator}`;
+  const noteLine = note?.trim() ? `\n${note.trim()}` : "";
+  const visibleMessage = `${visibleStatus}\n${progressLine}${noteLine}${devIndicator}`;
 
   // Build hidden hint based on batch status
   const taskShortId = shortId(task.sessionID);
@@ -114,17 +116,13 @@ export function notifyParentSession(
     state.scheduledKind = undefined;
 
     try {
+      // V2 has no hidden part inside a prompt: session.synthetic is a real
+      // message the user sees. Send one steering message containing both the
+      // user-facing status and the model hint instead of two turns.
       await ctx.session.prompt({
         sessionID: task.parentSessionID,
-        text: visibleMessage,
-        delivery: "queue",
-      });
-
-      // The hint is for the model, not the user, so it must not admit a new turn.
-      await ctx.session.synthetic({
-        sessionID: task.parentSessionID,
-        text: hiddenHint,
-        delivery: "queue",
+        text: `${visibleMessage}\n\n${hiddenHint}`,
+        delivery: "steer",
       });
     } catch {
       // Ignore notification errors

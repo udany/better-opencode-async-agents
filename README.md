@@ -54,7 +54,7 @@ This is the subagent/subtask plugin we all know and love, with some key features
 |------|-------------|
 | `bgagent_task` | Launch async background agent tasks (or resume/follow-up) with description, prompt, agent type, optional `model` override (`provider/model-id`), optional `prefix` for the session title (`""` omits it), and `interactive` for user-facing sessions. Defaults to the parent conversation's model. In resume mode, `model` switches the task to a different provider/model |
 | `bgagent_output` | Get task results (blocking or non-blocking) with configurable timeout and message filtering |
-| `bgagent_cancel` | Cancel a running task |
+| `bgagent_cancel` | Cancel a running or resumed task |
 | `bgagent_list` | List all tasks (agent + provider/model) with optional status filter |
 | `bgagent_clear` | Abort and clear all tasks |
 | `bgagent_steer` | Send a steering message to a running task; the agent reads it at its next step and changes course. Optional `model` switches the task to another provider/model |

@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import type { BackgroundTask, OpencodeClient } from "../../types";
 import { launchTask, listAvailableAgents, watchPromptStart } from "../task-lifecycle";
+import { pollRunningTasks } from "../polling";
 
 // =============================================================================
 // Fixtures
@@ -46,13 +47,13 @@ function makeTask(overrides: Partial<BackgroundTask> = {}): BackgroundTask {
 describe("listAvailableAgents", () => {
   test("reads the V2 agent list envelope", async () => {
     const ctx = {
-      agent: { list: async () => ({ data: [{ name: "athena" }, { name: "build" }] }) },
+      agent: { list: async () => ({ data: [{ id: "athena" }, { id: "build" }] }) },
     };
     expect(await listAvailableAgents(ctx as never)).toEqual(["athena", "build"]);
   });
 
   test("accepts a bare array result", async () => {
-    const ctx = { agent: { list: async () => [{ name: "athena" }] } };
+    const ctx = { agent: { list: async () => [{ id: "athena" }] } };
     expect(await listAvailableAgents(ctx as never)).toEqual(["athena"]);
   });
 
@@ -91,7 +92,7 @@ describe("launchTask agent validation", () => {
   test("rejects an agent the project cannot launch, before creating a session", async () => {
     let created = false;
     const ctx = {
-      agent: { list: async () => ({ data: [{ name: "athena" }] }) },
+      agent: { list: async () => ({ data: [{ id: "athena" }] }) },
       session: {
         create: async () => {
           created = true;
@@ -119,7 +120,7 @@ describe("launchTask agent validation", () => {
 
   test("launches when the agent is available", async () => {
     const ctx = {
-      agent: { list: async () => ({ data: [{ name: "athena" }] }) },
+      agent: { list: async () => ({ data: [{ id: "athena" }] }) },
       session: {
         create: async () => ({ id: "ses_child" }),
         get: async () => ({ model: { providerID: "opencode-go", id: "deepseek-v4.1-flash" } }),
@@ -257,5 +258,58 @@ describe("watchPromptStart", () => {
 
     expect(task.status).toBe("completed");
     expect(task.error).toBeUndefined();
+  });
+});
+
+describe("child completion", () => {
+  test("does not finish when an assistant turn ends with a tool call", async () => {
+    const task = makeTask();
+    const tasks = new Map([[task.sessionID, task]]);
+    const toolCallTurn = [
+      { type: "user", text: "inspect the repository" },
+      {
+        type: "assistant",
+        time: { created: 1, completed: 2 },
+        content: [{ type: "tool", name: "todowrite", state: { status: "completed" } }],
+      },
+    ];
+
+    await pollRunningTasks(
+      {} as never,
+      tasks,
+      null,
+      async () => {},
+      () => {},
+      () => {},
+      () => {},
+      () => [task],
+      async () => toolCallTurn as never
+    );
+
+    expect(task.status).toBe("running");
+    expect(task.completedAt).toBeUndefined();
+  });
+
+  test("finishes when the fake child records a successful idle outcome", async () => {
+    const task = makeTask();
+    const tasks = new Map([[task.sessionID, task]]);
+
+    await pollRunningTasks(
+      {} as never,
+      tasks,
+      null,
+      async () => {},
+      () => {},
+      () => {},
+      () => {},
+      () => [task],
+      async () =>
+        [
+          { type: "assistant", content: [{ type: "text", text: "finished" }] },
+          { type: "idle", outcome: "succeeded" },
+        ] as never
+    );
+
+    expect(task.status).toBe("completed");
   });
 });

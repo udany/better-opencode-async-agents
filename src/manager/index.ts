@@ -1,4 +1,5 @@
 import type { Plugin } from "@opencode/plugin";
+import { BGAGENT_CHILD_BLOCKED } from "../constants";
 import { lastMessageOutcome, setTaskStatus, shortId } from "../helpers";
 import { ERROR_MESSAGES, SUCCESS_MESSAGES } from "../prompts";
 import { getPersistedTask, loadTasks, saveTask } from "../storage";
@@ -439,9 +440,6 @@ export class BackgroundManager {
           task.status = "completed";
           captureTaskResultFromMessages(task, messages);
         }
-      } else if (last.type === "assistant" && typeof last.time?.completed === "number") {
-        task.status = "completed";
-        captureTaskResultFromMessages(task, messages);
       } else {
         return;
       }
@@ -509,6 +507,21 @@ export class BackgroundManager {
    * Returns null when the session (or its permissions) cannot be read.
    */
   async getTaskPermissions(sessionID: string): Promise<SessionPermission[] | null> {
+    const task = this.tasks.get(sessionID);
+    if (task) {
+      // V2 blocks child tools in the per-request context hook, not in session
+      // permissions. Report the same policy here so bgagent_progress does not
+      // claim a child can launch tasks or clear the parent's list.
+      const blocked: string[] = [...BGAGENT_CHILD_BLOCKED];
+      if (task.kind !== "interactive") {
+        blocked.push("bgagent_finish", "bgagent_rename");
+      }
+      return blocked.map((permission) => ({
+        permission,
+        pattern: "*",
+        action: "deny" as const,
+      }));
+    }
     return getSessionPermissions(sessionID, this.ctx);
   }
 
@@ -633,14 +646,14 @@ export class BackgroundManager {
    * so the parent is updated WITHOUT dumping the child's full history into its context.
    */
   async reportToParent(childSessionID: string, message: string): Promise<string> {
-    const task = this.tasks.get(childSessionID);
+    const task = await this.getTaskWithFallback(childSessionID);
     if (!task || !task.parentSessionID) {
       return ERROR_MESSAGES.reportNoParent;
     }
     await this.ctx.session.prompt({
       sessionID: task.parentSessionID,
       text: `[Background agent report | agent: ${task.agent} | task: ${task.description}]\n${message}`,
-      delivery: "queue",
+      delivery: "steer",
     });
     return SUCCESS_MESSAGES.reportSent(task.parentSessionID.slice(0, 8));
   }
@@ -669,24 +682,13 @@ export class BackgroundManager {
     if (task.status !== "running" && task.status !== "resumed") {
       return ERROR_MESSAGES.finishNotRunning(task.status);
     }
-    if (message) {
-      try {
-        await this.ctx.session.prompt({
-          sessionID: task.parentSessionID,
-          text: message,
-          delivery: "queue",
-        });
-      } catch {
-        // Best-effort handoff message.
-      }
-    }
     resetNotificationState(task.sessionID);
     await captureTaskResult(task, (sessionID) => this.getTaskMessages(sessionID));
     setTaskStatus(task, "completed", {
       persistFn: (t) => void this.persistTask(t),
       emitFn: (eventType, t) => this.emitTaskEvent(eventType, t),
     });
-    this.notifyParentSession(task);
+    this.notifyParentSession(task, message);
     return SUCCESS_MESSAGES.finished(shortId(task.sessionID));
   }
 
@@ -753,8 +755,8 @@ export class BackgroundManager {
     }
   }
 
-  private notifyParentSession(task: BackgroundTask): void {
-    notifyParentSession(task, this.ctx, this.directory, () => this.getAllTasks());
+  private notifyParentSession(task: BackgroundTask, note?: string): void {
+    notifyParentSession(task, this.ctx, this.directory, () => this.getAllTasks(), note);
   }
 
   private startEventSubscription(): void {

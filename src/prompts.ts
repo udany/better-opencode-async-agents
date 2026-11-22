@@ -41,9 +41,9 @@ Shows all running, completed, error, and cancelled background tasks with their s
 Arguments:
 - status: Optional filter by status ("running", "completed", "error", "cancelled").`,
 
-  backgroundCancel: `Cancel a running background task.
+  backgroundCancel: `Cancel an active background task (running or resumed).
 
-Only works for tasks with status "running". Aborts the background session and marks the task as cancelled.
+Only works for tasks with status "running" or "resumed". Aborts the background session and marks the task as cancelled.
 
 Arguments:
 - task_id: Required task ID to cancel.`,

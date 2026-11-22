@@ -180,25 +180,33 @@ describe("bgagent_progress", () => {
 });
 
 describe("bgagent_report", () => {
-  test("forwards a marked report to the parent without changing its message", async () => {
+  test("loads a moved child by session ID and forwards its report to the parent", async () => {
     const task = createMockTask({
       agent: "researcher",
       description: "Investigate the report path",
     });
     const prompt = mock(() => Promise.resolve());
+    const lookup = mock(() => Promise.resolve(task));
     const manager = Object.assign(Object.create(BackgroundManager.prototype), {
-      tasks: new Map([[task.sessionID, task]]),
+      tasks: new Map(),
+      getTaskWithFallback: lookup,
       ctx: { session: { prompt } },
     }) as BackgroundManager;
     const originalMessage = "Done.\nStill need Y; preserve punctuation: [] {} | V";
 
-    await manager.reportToParent(task.sessionID, originalMessage);
+    const reportTool = createBackgroundReport(manager);
+    const result = await reportTool.execute(
+      { message: originalMessage },
+      { sessionID: task.sessionID } as any
+    );
 
+    expect(result.content).toContain("Report sent to parent");
     expect(prompt).toHaveBeenCalledWith({
       sessionID: task.parentSessionID,
       text: `[Background agent report | agent: ${task.agent} | task: ${task.description}]\n${originalMessage}`,
-      delivery: "queue",
+      delivery: "steer",
     });
+    expect(lookup).toHaveBeenCalledWith(task.sessionID);
   });
 
   test("creates a tool with correct description", () => {
