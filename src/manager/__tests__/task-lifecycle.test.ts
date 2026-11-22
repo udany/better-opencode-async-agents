@@ -23,7 +23,7 @@ describe("task-lifecycle", () => {
     test("throws error when task not found", async () => {
       const tasks = new Map<string, BackgroundTask>();
       const mockClient = {
-        session: { abort: mock(() => Promise.resolve()) },
+        session: { interrupt: mock(() => Promise.resolve()) },
       };
 
       await expect(cancelTask("nonexistent", tasks, mockClient as any)).rejects.toThrow(
@@ -35,7 +35,7 @@ describe("task-lifecycle", () => {
       const task = createMockTask({ status: "completed" });
       const tasks = new Map<string, BackgroundTask>([[task.sessionID, task]]);
       const mockClient = {
-        session: { abort: mock(() => Promise.resolve()) },
+        session: { interrupt: mock(() => Promise.resolve()) },
       };
 
       await expect(cancelTask(task.sessionID, tasks, mockClient as any)).rejects.toThrow(
@@ -46,28 +46,28 @@ describe("task-lifecycle", () => {
     test("cancels running task successfully", async () => {
       const task = createMockTask({ status: "running" });
       const tasks = new Map<string, BackgroundTask>([[task.sessionID, task]]);
-      const abortMock = mock(() => Promise.resolve());
+      const interruptMock = mock(() => Promise.resolve());
       const mockClient = {
-        session: { abort: abortMock },
+        session: { interrupt: interruptMock },
       };
 
       await cancelTask(task.sessionID, tasks, mockClient as any);
 
       expect(task.status).toBe("cancelled");
       expect(task.completedAt).toBeDefined();
-      expect(abortMock).toHaveBeenCalled();
+      expect(interruptMock).toHaveBeenCalledWith({ sessionID: task.sessionID });
     });
   });
 
   describe("getTaskMessages", () => {
     test("returns messages array on success", async () => {
       const mockMessages = [
-        { info: { role: "user" }, parts: [{ type: "text", text: "hello" }] },
-        { info: { role: "assistant" }, parts: [{ type: "text", text: "hi" }] },
+        { type: "user", text: "hello" },
+        { type: "assistant", content: [{ type: "text", text: "hi" }] },
       ];
       const mockClient = {
         session: {
-          messages: mock(() => Promise.resolve({ data: mockMessages })),
+          context: mock(() => Promise.resolve(mockMessages)),
         },
       };
 
@@ -75,15 +75,15 @@ describe("task-lifecycle", () => {
       expect(result).toHaveLength(2);
     });
 
-    test("throws error on failure", async () => {
+    test("propagates a read failure", async () => {
       const mockClient = {
         session: {
-          messages: mock(() => Promise.resolve({ error: "Session not found" })),
+          context: mock(() => Promise.reject(new Error("Session not found"))),
         },
       };
 
       await expect(getTaskMessages("ses_123", mockClient as any)).rejects.toThrow(
-        "Error fetching messages"
+        "Session not found"
       );
     });
   });
@@ -92,7 +92,7 @@ describe("task-lifecycle", () => {
     test("returns true when session exists", async () => {
       const mockClient = {
         session: {
-          get: mock(() => Promise.resolve({ data: { id: "ses_123" } })),
+          get: mock(() => Promise.resolve({ id: "ses_123" })),
         },
       };
 
@@ -103,7 +103,7 @@ describe("task-lifecycle", () => {
     test("returns false when session does not exist", async () => {
       const mockClient = {
         session: {
-          get: mock(() => Promise.resolve({ error: "not found", data: null })),
+          get: mock(() => Promise.reject(new Error("not found"))),
         },
       };
 
