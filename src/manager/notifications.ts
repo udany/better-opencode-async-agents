@@ -1,5 +1,4 @@
 import { shortId } from "../helpers";
-import { NOTIFICATION_MESSAGES, SYSTEM_HINT_MESSAGES } from "../prompts";
 import type { BackgroundTask, OpencodeClient } from "../types";
 
 // =============================================================================
@@ -17,9 +16,12 @@ interface NotifyState {
   scheduledKind?: NotifyKind;
   sentKind?: NotifyKind;
   timer?: ReturnType<typeof setTimeout>;
+  cleanupTimer?: ReturnType<typeof setTimeout>;
+  report?: { sentAt: number; message: string };
 }
 
 const notifyStateMap = new Map<string, NotifyState>();
+const RECENT_REPORT_WINDOW_MS = 30_000;
 
 // =============================================================================
 // Notification Functions
@@ -31,8 +33,6 @@ const notifyStateMap = new Map<string, NotifyState>();
 export function notifyParentSession(
   task: BackgroundTask,
   ctx: OpencodeClient,
-  _directory: string,
-  getTasksArray: () => BackgroundTask[],
   note?: string
 ): void {
   // --- DEDUPLICATION GUARD START ---
@@ -74,40 +74,24 @@ export function notifyParentSession(
   );
   const stoppedManually = task.status === "cancelled" && task.error === "stopped manually";
 
-  // Calculate batch progress
-  const batchTasks = getTasksArray().filter((t) => t.batchId === task.batchId);
-  const totalTasks = batchTasks.length;
-  const completedTasks = batchTasks.filter(
-    (t) => t.status === "completed" || t.status === "error" || t.status === "cancelled"
-  ).length;
-  const runningTasks = batchTasks.filter((t) => t.status === "running").length;
-
-  // Build visible message
-  const visibleStatus = stoppedManually
-    ? NOTIFICATION_MESSAGES.visibleTaskStopped(task.description, duration)
-    : task.status === "completed"
-      ? NOTIFICATION_MESSAGES.visibleTaskCompleted(task.description, duration)
-      : task.status === "error"
-        ? NOTIFICATION_MESSAGES.visibleTaskFailed(task.description, duration)
-        : NOTIFICATION_MESSAGES.visibleTaskCancelled(task.description, duration);
-  const progressLine = NOTIFICATION_MESSAGES.taskProgressLine(completedTasks, totalTasks);
-  const devIndicator =
-    process.env.SUPERAGENTS_DEBUG === "1" ? ` ${NOTIFICATION_MESSAGES.devHintIndicator}` : "";
-  const noteLine = note?.trim() ? `\n${note.trim()}` : "";
-  const visibleMessage = `${visibleStatus}\n${progressLine}${noteLine}${devIndicator}`;
-
-  // Build hidden hint based on batch status
-  const taskShortId = shortId(task.sessionID);
-  let hiddenHint: string;
-  if (task.status === "error") {
-    hiddenHint = SYSTEM_HINT_MESSAGES.errorHint(taskShortId, task.error || "Unknown error");
-  } else if (stoppedManually) {
-    hiddenHint = SYSTEM_HINT_MESSAGES.stoppedHint(taskShortId);
-  } else if (runningTasks > 0) {
-    hiddenHint = SYSTEM_HINT_MESSAGES.runningTasksHint(taskShortId);
-  } else {
-    hiddenHint = SYSTEM_HINT_MESSAGES.allTasksDoneHint(totalTasks);
+  const recentReport =
+    state.report && Date.now() - state.report.sentAt <= RECENT_REPORT_WINDOW_MS
+      ? state.report
+      : undefined;
+  const finalMessage = (note?.trim() || task.result?.trim() || "").trim();
+  const lines: string[] = [];
+  if (!recentReport) {
+    lines.push(`Task ID: ${shortId(task.sessionID)}`);
+    lines.push(`Description: ${task.description}`);
   }
+  lines.push(`Status: ${stoppedManually ? "cancelled (stopped manually)" : task.status}`);
+  lines.push(`Duration: ${duration}`);
+  lines.push(`Tool calls: ${task.progress?.toolCalls ?? "unknown"}`);
+  if (task.error && !stoppedManually) lines.push(`Error: ${task.error}`);
+  if (finalMessage && finalMessage !== recentReport?.message.trim()) {
+    lines.push(`Final message: ${finalMessage}`);
+  }
+  const notification = lines.join("\n");
 
   const timer = setTimeout(async () => {
     // Mark as sent BEFORE the async call to prevent races
@@ -116,12 +100,10 @@ export function notifyParentSession(
     state.scheduledKind = undefined;
 
     try {
-      // V2 has no hidden part inside a prompt: session.synthetic is a real
-      // message the user sees. Send one steering message containing both the
-      // user-facing status and the model hint instead of two turns.
+      // Send one factual status message to the parent session.
       await ctx.session.prompt({
         sessionID: task.parentSessionID,
-        text: `${visibleMessage}\n\n${hiddenHint}`,
+        text: notification,
         delivery: "steer",
       });
     } catch {
@@ -129,7 +111,7 @@ export function notifyParentSession(
     }
 
     // Clean up state after a delay (allow for resume resets)
-    setTimeout(() => {
+    state.cleanupTimer = setTimeout(() => {
       notifyStateMap.delete(task.sessionID);
     }, 5000);
   }, 200);
@@ -137,16 +119,30 @@ export function notifyParentSession(
   state.timer = timer;
 }
 
+/** Records a child report so its nearby completion notice adds only new facts. */
+export function recordTaskReport(taskSessionID: string, message: string): void {
+  const state = notifyStateMap.get(taskSessionID) ?? {};
+  state.report = { sentAt: Date.now(), message: message.trim() };
+  notifyStateMap.set(taskSessionID, state);
+}
+
 /**
  * Resets the notification deduplication state for a task.
  * Call this when a task re-enters "running" state (e.g., resume).
  */
-export function resetNotificationState(taskSessionID: string): void {
+export function resetNotificationState(taskSessionID: string, preserveReport = false): void {
   const state = notifyStateMap.get(taskSessionID);
   if (state?.timer) {
     clearTimeout(state.timer);
   }
-  notifyStateMap.delete(taskSessionID);
+  if (state?.cleanupTimer) {
+    clearTimeout(state.cleanupTimer);
+  }
+  if (preserveReport && state?.report) {
+    notifyStateMap.set(taskSessionID, { report: state.report });
+  } else {
+    notifyStateMap.delete(taskSessionID);
+  }
 }
 
 /**

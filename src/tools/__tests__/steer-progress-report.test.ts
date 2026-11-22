@@ -203,7 +203,7 @@ describe("bgagent_report", () => {
     expect(result.content).toContain("Report sent to parent");
     expect(prompt).toHaveBeenCalledWith({
       sessionID: task.parentSessionID,
-      text: `[Background agent report | agent: ${task.agent} | task: ${task.description}]\n${originalMessage}`,
+      text: `[Background agent report | task: ${shortId(task.sessionID)} | agent: ${task.agent} | description: ${task.description}]\n${originalMessage}`,
       delivery: "steer",
     });
     expect(lookup).toHaveBeenCalledWith(task.sessionID);

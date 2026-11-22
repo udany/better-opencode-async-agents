@@ -10,6 +10,7 @@ This project adheres to [Semantic Versioning](https://semver.org/).
 - **OpenCode 2 async task lifecycle (2026-11-22)**: A finished assistant tool-call message no longer marks a child complete; completion now waits for the session's explicit idle outcome.
 - **Moved child sessions (2026-11-22)**: Child policy and report lookups reload task metadata by stable session ID, so changing the session directory does not lose the task or its parent.
 - **Cancellation and child reports (2026-11-22)**: Cancellation accepts both running and resumed tasks, and `bgagent_report` forwards through a parent-directed steering prompt whose delivery is covered end to end by a fake-child test.
+- **Task notifications (2026-11-22)**: Replaced instruction-style completion hints with task facts, added tool count and final text, and omitted identity or final text already delivered by a recent child report.
 
 ### Changed
 - **Improved fork context display format**: Role labels changed from `[USER]`/`[ASSISTANT]` to `User:`/`Agent:` for better readability

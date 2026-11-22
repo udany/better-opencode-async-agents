@@ -17,7 +17,7 @@ import type {
 } from "../types";
 import { handleEvent, startEventSubscription } from "./events";
 import { filterMessages } from "./messages";
-import { notifyParentSession, resetNotificationState } from "./notifications";
+import { notifyParentSession, recordTaskReport, resetNotificationState } from "./notifications";
 import { pollRunningTasks, startPolling, stopPolling, updateTaskProgress } from "./polling";
 import {
   cancelTask,
@@ -652,9 +652,10 @@ export class BackgroundManager {
     }
     await this.ctx.session.prompt({
       sessionID: task.parentSessionID,
-      text: `[Background agent report | agent: ${task.agent} | task: ${task.description}]\n${message}`,
+      text: `[Background agent report | task: ${shortId(task.sessionID)} | agent: ${task.agent} | description: ${task.description}]\n${message}`,
       delivery: "steer",
     });
+    recordTaskReport(task.sessionID, message);
     return SUCCESS_MESSAGES.reportSent(task.parentSessionID.slice(0, 8));
   }
 
@@ -682,7 +683,7 @@ export class BackgroundManager {
     if (task.status !== "running" && task.status !== "resumed") {
       return ERROR_MESSAGES.finishNotRunning(task.status);
     }
-    resetNotificationState(task.sessionID);
+    resetNotificationState(task.sessionID, true);
     await captureTaskResult(task, (sessionID) => this.getTaskMessages(sessionID));
     setTaskStatus(task, "completed", {
       persistFn: (t) => void this.persistTask(t),
@@ -756,7 +757,7 @@ export class BackgroundManager {
   }
 
   private notifyParentSession(task: BackgroundTask, note?: string): void {
-    notifyParentSession(task, this.ctx, this.directory, () => this.getAllTasks(), note);
+    notifyParentSession(task, this.ctx, note);
   }
 
   private startEventSubscription(): void {
