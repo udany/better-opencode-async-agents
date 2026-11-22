@@ -1,142 +1,160 @@
-import { describe, expect, test } from "bun:test";
-import plugin from "./index";
+import { afterEach, describe, expect, test } from "bun:test";
+import { mkdirSync } from "node:fs";
+import { join } from "node:path";
 
-const createMockContext = (overrides = {}) => ({
-  client: {
-    event: { subscribe: async () => ({ stream: [] }) },
-    session: {
-      create: async () => ({ data: { id: "ses_test123" } }),
-      status: async () => ({ data: {} }),
-      messages: async () => ({ data: [] }),
-      get: async () => ({ data: { id: "ses_test123" } }),
-      abort: async () => ({}),
-      prompt: async () => ({}),
-      promptAsync: async () => ({}),
-    },
-    config: {
-      get: async () => ({ data: { agent: {} } }),
-    },
-    ...overrides,
-  },
-  directory: "/test",
-  project: "test-project",
-  worktree: "/test",
-  serverUrl: "http://localhost",
-  $: {},
+const home = join(import.meta.dir, "..", ".temp", "home");
+mkdirSync(home, { recursive: true });
+process.env.HOME = home;
+process.env.USERPROFILE = home;
+
+const { default: plugin } = await import("./index");
+
+type Tool = {
+  name: string;
+  execute: (
+    input: unknown,
+    context: unknown
+  ) => Promise<{ content: string; metadata?: Record<string, unknown> }>;
+};
+
+const cleanups: Array<() => void | Promise<void>> = [];
+
+afterEach(async () => {
+  while (cleanups.length > 0) {
+    await cleanups.pop()?.();
+  }
 });
 
+async function load(overrides: Record<string, unknown> = {}): Promise<Map<string, Tool>> {
+  const tools = new Map<string, Tool>();
+  const context = {
+    location: { directory: "/test" },
+    tool: {
+      transform: async (callback: (editor: { add: (tool: Tool) => void }) => void) => {
+        callback({ add: (tool) => tools.set(tool.name, tool) });
+      },
+    },
+    session: {
+      hook: async () => {},
+      context: async () => [],
+      get: async () => ({
+        id: "ses_test123",
+        model: { providerID: "opencode-go", id: "deepseek-v4.1-flash" },
+      }),
+      create: async () => ({ id: "ses_test123" }),
+      prompt: async () => ({}),
+      synthetic: async () => ({}),
+      interrupt: async () => ({}),
+      update: async () => {},
+      switchModel: async () => {},
+      switchAgent: async () => {},
+    },
+    event: {
+      subscribe: async function* () {
+        // The manager keeps a subscription open; cleanup aborts it.
+      },
+    },
+    agent: {
+      list: async () => ({ data: [{ name: "explore" }, { name: "build" }] }),
+    },
+    ...overrides,
+  };
+
+  const cleanup = await plugin.setup(context as never);
+  if (typeof cleanup === "function") cleanups.push(cleanup);
+  return tools;
+}
+
+const toolContext = { sessionID: "parent", messageID: "msg", agent: "test", id: "call" };
+
 describe("Background Agent Plugin", () => {
-  test("should export a default function", () => {
-    expect(plugin).toBeInstanceOf(Function);
+  test("exports a V2 definition", () => {
+    expect(plugin.id).toBe("better-opencode-async-agents");
+    expect(plugin.setup).toBeFunction();
   });
 
-  test("should return an object with tool property when called", async () => {
-    const mockContext = createMockContext();
-    const result = await plugin(mockContext as any);
-
-    expect(result).toBeObject();
-    expect(result).toHaveProperty("tool");
-    expect(result.tool).toBeObject();
+  test("registers every expected tool", async () => {
+    const tools = await load();
+    expect([...tools.keys()].sort()).toEqual([
+      "bgagent_cancel",
+      "bgagent_clear",
+      "bgagent_finish",
+      "bgagent_list",
+      "bgagent_output",
+      "bgagent_progress",
+      "bgagent_rename",
+      "bgagent_report",
+      "bgagent_steer",
+      "bgagent_task",
+    ]);
   });
 
-  test("should export all expected tools", async () => {
-    const mockContext = createMockContext();
-    const result = await plugin(mockContext as any);
-
-    // Core tools that exist in current implementation
-    expect(result.tool).toHaveProperty("bgagent_task");
-    expect(result.tool).toHaveProperty("bgagent_output");
-    expect(result.tool).toHaveProperty("bgagent_cancel");
-    expect(result.tool).toHaveProperty("bgagent_list");
-    expect(result.tool).toHaveProperty("bgagent_clear");
-  });
-
-  test("should return an object with event property", async () => {
-    const mockContext = createMockContext();
-    const result = await plugin(mockContext as any);
-
-    expect(result).toHaveProperty("event");
-    expect(result.event).toBeInstanceOf(Function);
+  test("returns a cleanup function", async () => {
+    const tools = await load();
+    expect(tools.size).toBe(10);
+    expect(cleanups.length).toBe(1);
   });
 });
 
 describe("bgagent_task tool", () => {
-  test("should return error when agent is missing", async () => {
-    const mockContext = createMockContext();
-    const result = await plugin(mockContext as any);
-    const taskTool = result.tool!.bgagent_task;
+  test("returns an error when agent is missing", async () => {
+    const tools = await load();
+    const result = await tools.get("bgagent_task")!.execute(
+      { description: "test", prompt: "test", agent: "" },
+      toolContext
+    );
 
-    const output = await taskTool.execute({ description: "test", prompt: "test", agent: "" }, {
-      sessionID: "parent",
-      messageID: "msg",
-      agent: "test",
-    } as any);
-
-    expect(output).toContain("Agent parameter is required");
+    expect(result.content).toContain("Agent parameter is required");
   });
 
-  test("should launch task with valid parameters", async () => {
-    const mockContext = createMockContext();
-    const result = await plugin(mockContext as any);
-    const taskTool = result.tool!.bgagent_task;
-
-    const output = await taskTool.execute(
+  test("launches a task with valid parameters", async () => {
+    const tools = await load();
+    const result = await tools.get("bgagent_task")!.execute(
       { description: "test task", prompt: "do something", agent: "explore" },
-      { sessionID: "parent", messageID: "msg", agent: "test" } as any
+      toolContext
     );
 
-    expect(output).toContain("Background task launched");
-    // Task ID is now session ID format (ses_*)
-    expect(output).toContain("Task ID:");
+    expect(result.content).toContain("Background task launched");
+    expect(result.content).toContain("Task ID:");
   });
 
-  test("should support resume mode via resume parameter", async () => {
-    const mockContext = createMockContext();
-    const result = await plugin(mockContext as any);
-    const taskTool = result.tool!.bgagent_task;
-
-    // Try to resume a non-existent task
-    const output = await taskTool.execute(
+  test("supports resume mode for an unknown task", async () => {
+    const tools = await load();
+    const result = await tools.get("bgagent_task")!.execute(
       { resume: "ses_nonexistent", description: "", prompt: "follow up", agent: "" },
-      { sessionID: "parent", messageID: "msg", agent: "test" } as any
+      toolContext
     );
 
-    expect(output).toContain("Task not found");
+    expect(result.content).toContain("Task not found");
   });
 });
 
 describe("bgagent_output tool", () => {
-  test("should return error when task not found", async () => {
-    const mockContext = createMockContext();
-    const result = await plugin(mockContext as any);
-    const outputTool = result.tool!.bgagent_output;
+  test("returns an error when task is not found", async () => {
+    const tools = await load();
+    const result = await tools.get("bgagent_output")!.execute(
+      { task_id: "ses_nonexistent" },
+      {}
+    );
 
-    const output = await outputTool.execute({ task_id: "ses_nonexistent" }, {} as any);
-
-    expect(output).toContain("Task not found");
+    expect(result.content).toContain("Task not found");
   });
 });
 
 describe("bgagent_list tool", () => {
-  test("should return empty message when no tasks", async () => {
-    const mockContext = createMockContext();
-    const result = await plugin(mockContext as any);
-    const listTool = result.tool!.bgagent_list;
+  test("returns the empty message when there are no tasks", async () => {
+    const tools = await load();
+    const result = await tools.get("bgagent_list")!.execute({}, {});
 
-    const output = await listTool.execute({}, {} as any);
-
-    expect(output).toContain("No background tasks found");
+    expect(result.content).toContain("No background tasks found");
   });
 });
 
 describe("bgagent_clear tool", () => {
-  test("should return message when no tasks to clear", async () => {
-    const mockContext = createMockContext();
-    const result = await plugin(mockContext as any);
-    const clearTool = result.tool!.bgagent_clear;
+  test("returns the empty message when there is nothing to clear", async () => {
+    const tools = await load();
+    const result = await tools.get("bgagent_clear")!.execute({}, {});
 
-    const output = await clearTool.execute({}, {} as any);
-
-    expect(output).toContain("No background tasks to clear");
+    expect(result.content).toContain("No background tasks to clear");
   });
 });
