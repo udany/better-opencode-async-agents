@@ -124,6 +124,7 @@ export function notifyParentSession(
       await ctx.session.synthetic({
         sessionID: task.parentSessionID,
         text: hiddenHint,
+        delivery: "queue",
       });
     } catch {
       // Ignore notification errors
