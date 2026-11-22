@@ -37,14 +37,14 @@ describe("bgagent_steer", () => {
 
   test("returns error when task not found", async () => {
     const tool = createBackgroundSteer(makeManager());
-    const result = await tool.execute({ task_id: "nope", message: "hi" }, {} as any);
+    const { content: result } = await tool.execute({ task_id: "nope", message: "hi" }, {} as any);
     expect(result).toContain("Task not found");
   });
 
   test("returns error when task is not running", async () => {
     const task = createMockTask({ status: "completed" });
     const tool = createBackgroundSteer(makeManager(task));
-    const result = await tool.execute({ task_id: task.sessionID, message: "hi" }, {} as any);
+    const { content: result } = await tool.execute({ task_id: task.sessionID, message: "hi" }, {} as any);
     expect(result).toContain("cannot be steered");
   });
 
@@ -52,7 +52,7 @@ describe("bgagent_steer", () => {
     const task = createMockTask({ status: "running" });
     const manager = makeManager(task);
     const tool = createBackgroundSteer(manager);
-    const result = await tool.execute(
+    const { content: result } = await tool.execute(
       { task_id: task.sessionID, message: "give status report" },
       {} as any
     );
@@ -64,7 +64,7 @@ describe("bgagent_steer", () => {
     const task = createMockTask({ status: "running", model: { providerID: "a", modelID: "b" } });
     const manager = makeManager(task);
     const tool = createBackgroundSteer(manager);
-    const result = await tool.execute(
+    const { content: result } = await tool.execute(
       { task_id: task.sessionID, message: "continue", model: "opencode-go/deepseek-v4.1-flash" },
       {} as any
     );
@@ -79,7 +79,7 @@ describe("bgagent_steer", () => {
     const task = createMockTask({ status: "running" });
     const manager = makeManager(task);
     const tool = createBackgroundSteer(manager);
-    const result = await tool.execute(
+    const { content: result } = await tool.execute(
       { task_id: task.sessionID, message: "continue", model: "no-slash" },
       {} as any
     );
@@ -92,13 +92,15 @@ describe("bgagent_steer", () => {
     const manager = makeManager(task);
     const tool = createBackgroundSteer(manager);
     const metadataMock = mock(() => {});
-    const result = await tool.execute({ task_id: task.sessionID, message: "give status report" }, {
-      metadata: metadataMock,
-    } as any);
+    const { content: result, metadata } = await tool.execute(
+      { task_id: task.sessionID, message: "give status report" },
+      { metadata: metadataMock } as any
+    );
     expect(result).toContain("Steering message sent");
-    expect(metadataMock).toHaveBeenCalledWith({
+    expect(metadata).toEqual({
       title: `steer: ${task.description}`,
-      metadata: { sessionId: task.sessionID, parentSessionId: task.parentSessionID },
+      sessionId: task.sessionID,
+      parentSessionId: task.parentSessionID,
     });
   });
 });
@@ -126,7 +128,7 @@ describe("bgagent_progress", () => {
     getTaskWithFallback: mock(() => Promise.resolve(task)),
     getTaskMessages: mock(() =>
       Promise.resolve([
-        { info: { role: "assistant" }, parts: [{ type: "text", text: "latest output here" }] },
+        { type: "assistant", content: [{ type: "text", text: "latest output here" }] },
       ])
     ),
     getTaskPermissions: mock(() => Promise.resolve(permissions)),
@@ -139,13 +141,13 @@ describe("bgagent_progress", () => {
 
   test("returns error when task not found", async () => {
     const tool = createBackgroundProgress(makeManager());
-    const result = await tool.execute({ task_id: "nope" }, {} as any);
+    const { content: result } = await tool.execute({ task_id: "nope" }, {} as any);
     expect(result).toContain("Task not found");
   });
 
   test("returns compact metadata and tail", async () => {
     const tool = createBackgroundProgress(makeManager(taskWithProgress));
-    const result = await tool.execute({ task_id: taskWithProgress.sessionID }, {} as any);
+    const { content: result } = await tool.execute({ task_id: taskWithProgress.sessionID }, {} as any);
     expect(result).toContain("Status: running");
     expect(result).toContain("Phase: tool");
     expect(result).toContain("Tool calls: 3");
@@ -156,7 +158,7 @@ describe("bgagent_progress", () => {
 
   test("tail=0 omits latest text", async () => {
     const tool = createBackgroundProgress(makeManager(taskWithProgress));
-    const result = await tool.execute({ task_id: taskWithProgress.sessionID, tail: 0 }, {} as any);
+    const { content: result } = await tool.execute({ task_id: taskWithProgress.sessionID, tail: 0 }, {} as any);
     expect(result).toContain("Tool calls: 3");
     expect(result).not.toContain("Latest text:");
   });
@@ -167,7 +169,7 @@ describe("bgagent_progress", () => {
       { permission: "bgagent_cancel", action: "deny" },
     ];
     const tool = createBackgroundProgress(makeManager(taskWithProgress, permissions));
-    const result = await tool.execute(
+    const { content: result } = await tool.execute(
       { task_id: taskWithProgress.sessionID, tail: 0 },
       {} as any
     );
@@ -183,26 +185,19 @@ describe("bgagent_report", () => {
       agent: "researcher",
       description: "Investigate the report path",
     });
-    const promptAsync = mock(() => Promise.resolve());
+    const prompt = mock(() => Promise.resolve());
     const manager = Object.assign(Object.create(BackgroundManager.prototype), {
       tasks: new Map([[task.sessionID, task]]),
-      client: { session: { promptAsync } },
+      ctx: { session: { prompt } },
     }) as BackgroundManager;
-    const originalMessage = "Done.\nStill need Y; preserve punctuation: [] {} | ✓";
+    const originalMessage = "Done.\nStill need Y; preserve punctuation: [] {} | V";
 
     await manager.reportToParent(task.sessionID, originalMessage);
 
-    expect(promptAsync).toHaveBeenCalledWith({
-      path: { id: task.parentSessionID },
-      body: {
-        agent: task.parentAgent,
-        parts: [
-          {
-            type: "text",
-            text: `[Background agent report | agent: ${task.agent} | task: ${task.description}]\n${originalMessage}`,
-          },
-        ],
-      },
+    expect(prompt).toHaveBeenCalledWith({
+      sessionID: task.parentSessionID,
+      text: `[Background agent report | agent: ${task.agent} | task: ${task.description}]\n${originalMessage}`,
+      delivery: "queue",
     });
   });
 
@@ -216,7 +211,7 @@ describe("bgagent_report", () => {
   test("sends report and returns parent id", async () => {
     const report = mock(() => Promise.resolve("Report sent to parent\nParent: `ses_parent`"));
     const tool = createBackgroundReport({ reportToParent: report });
-    const result = await tool.execute({ message: "done X, still need Y" }, {
+    const { content: result } = await tool.execute({ message: "done X, still need Y" }, {
       sessionID: "ses_child",
     } as any);
     expect(report).toHaveBeenCalledWith("ses_child", "done X, still need Y");
@@ -230,7 +225,7 @@ describe("bgagent_report", () => {
       )
     );
     const tool = createBackgroundReport({ reportToParent: report });
-    const result = await tool.execute({ message: "hi" }, { sessionID: "ses_child" } as any);
+    const { content: result } = await tool.execute({ message: "hi" }, { sessionID: "ses_child" } as any);
     expect(result).toContain("not a background task with a parent");
   });
 });

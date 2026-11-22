@@ -48,7 +48,7 @@ describe("tool factories", () => {
       const mockManager = createMockTaskManager();
       const tool = createBackgroundTask(mockManager);
 
-      const result = await tool.execute({ description: "test", prompt: "test", agent: "" }, {
+      const { content: result } = await tool.execute({ description: "test", prompt: "test", agent: "" }, {
         sessionID: "ses",
         messageID: "msg",
         agent: "test",
@@ -63,7 +63,7 @@ describe("tool factories", () => {
       const mockManager = createMockTaskManager(launchMock);
       const tool = createBackgroundTask(mockManager);
 
-      const result = await tool.execute(
+      const { content: result } = await tool.execute(
         { description: "test", prompt: "test prompt", agent: "explore" },
         { sessionID: "ses", messageID: "msg", agent: "test" } as any
       );
@@ -129,18 +129,16 @@ describe("tool factories", () => {
       const tool = createBackgroundTask(mockManager);
       const metadataMock = mock(() => {});
 
-      const result = await tool.execute(
+      const { content: result, metadata } = await tool.execute(
         { description: "test", prompt: "test prompt", agent: "explore" },
         { sessionID: "ses_parent", messageID: "msg", agent: "test", metadata: metadataMock } as any
       );
 
       expect(result).toContain("Background task launched");
-      expect(metadataMock).toHaveBeenCalledWith({
+      expect(metadata).toEqual({
         title: "test",
-        metadata: {
-          sessionId: mockTask.sessionID,
-          parentSessionId: mockTask.parentSessionID,
-        },
+        sessionId: mockTask.sessionID,
+        parentSessionId: mockTask.parentSessionID,
       });
     });
   });
@@ -165,7 +163,7 @@ describe("tool factories", () => {
       };
       const tool = createBackgroundCancel(mockManager);
 
-      const result = await tool.execute({ task_id: "nonexistent" }, {} as any);
+      const { content: result } = await tool.execute({ task_id: "nonexistent" }, {} as any);
 
       expect(result).toContain("Task not found");
     });
@@ -183,7 +181,7 @@ describe("tool factories", () => {
       const mockManager = { getAllTasks: mock(() => []) };
       const tool = createBackgroundList(mockManager);
 
-      const result = await tool.execute({}, {} as any);
+      const { content: result } = await tool.execute({}, {} as any);
 
       expect(result).toContain("No background tasks found");
     });
@@ -196,7 +194,7 @@ describe("tool factories", () => {
       const mockManager = { getAllTasks: mock(() => tasks) };
       const tool = createBackgroundList(mockManager);
 
-      const result = await tool.execute({ status: "running" }, {} as any);
+      const { content: result } = await tool.execute({ status: "running" }, {} as any);
 
       expect(result).toContain("1"); // shortId of ses_1
       expect(result).not.toContain("2"); // shortId of ses_2 is 2
@@ -213,7 +211,7 @@ describe("tool factories", () => {
       const mockManager = { getAllTasks: mock(() => tasks) };
       const tool = createBackgroundList(mockManager);
 
-      const result = await tool.execute({}, {} as any);
+      const { content: result } = await tool.execute({}, {} as any);
 
       expect(result).toContain("opencode-go/deepseek-v4.1-flash");
       expect(result).toContain("Model");
@@ -239,7 +237,7 @@ describe("tool factories", () => {
       };
       const tool = createBackgroundClear(mockManager);
 
-      const result = await tool.execute({}, {} as any);
+      const { content: result } = await tool.execute({}, {} as any);
 
       expect(result).toContain("No background tasks to clear");
       expect(clearMock).toHaveBeenCalled();
@@ -257,7 +255,7 @@ describe("tool factories", () => {
       };
       const tool = createBackgroundClear(mockManager);
 
-      const result = await tool.execute({}, {} as any);
+      const { content: result } = await tool.execute({}, {} as any);
 
       expect(result).toContain("Cleared all background tasks");
       expect(result).toContain("Running tasks aborted: 1");

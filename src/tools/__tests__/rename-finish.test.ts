@@ -30,7 +30,7 @@ describe("bgagent_rename", () => {
   test("renames the caller's own session when no task_id is given", async () => {
     const manager = makeManager();
     const tool = createBackgroundRename(manager);
-    const result = await tool.execute({ title: "new name" }, { sessionID: "ses_self" } as any);
+    const { content: result } = await tool.execute({ title: "new name" }, { sessionID: "ses_self" } as any);
     expect(result).toContain("Session renamed");
     expect(manager.renameSession).toHaveBeenCalledWith("ses_self", "new name");
   });
@@ -47,7 +47,7 @@ describe("bgagent_rename", () => {
 
   test("returns error when task_id is unknown", async () => {
     const tool = createBackgroundRename(makeManager());
-    const result = await tool.execute({ title: "x", task_id: "nope" }, {
+    const { content: result } = await tool.execute({ title: "x", task_id: "nope" }, {
       sessionID: "ses_self",
     } as any);
     expect(result).toContain("Task not found");
@@ -58,7 +58,7 @@ describe("bgagent_finish", () => {
   test("delegates to finishTask with the caller session and message", async () => {
     const finishTask = mock(() => Promise.resolve("✓ **Task finished** — parent notified"));
     const tool = createBackgroundFinish({ finishTask });
-    const result = await tool.execute({ message: "done X" }, { sessionID: "ses_child" } as any);
+    const { content: result } = await tool.execute({ message: "done X" }, { sessionID: "ses_child" } as any);
     expect(finishTask).toHaveBeenCalledWith("ses_child", "done X");
     expect(result).toContain("finished");
   });

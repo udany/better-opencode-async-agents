@@ -52,15 +52,15 @@ describe("createBackgroundOutput", () => {
       getTaskMessages: mock(() =>
         Promise.resolve([
           {
-            info: { role: "assistant" },
-            parts: [{ type: "text", text: "final assistant output" }],
+            type: "assistant",
+            content: [{ type: "text", text: "final assistant output" }],
           },
         ])
       ),
     });
 
     const tool = createBackgroundOutput(manager);
-    const result = await tool.execute({ task_id: completedTask.sessionID }, {} as any);
+    const { content: result } = await tool.execute({ task_id: completedTask.sessionID }, {} as any);
 
     expect(result).toContain("final assistant output");
     expect(manager.getTaskMessages).toHaveBeenCalledWith(completedTask.sessionID);
@@ -96,7 +96,7 @@ describe("createBackgroundOutput", () => {
     });
 
     const tool = createBackgroundOutput(manager);
-    const result = await tool.execute(
+    const { content: result } = await tool.execute(
       {
         task_id: completedTask.sessionID,
         full_session: true,
@@ -215,8 +215,8 @@ describe("createBackgroundOutput", () => {
       getTaskMessages: mock(() =>
         Promise.resolve([
           {
-            info: { role: "assistant" },
-            parts: [{ type: "text", text: "fallback output path" }],
+            type: "assistant",
+            content: [{ type: "text", text: "fallback output path" }],
           },
         ])
       ),
@@ -224,7 +224,7 @@ describe("createBackgroundOutput", () => {
     });
 
     const tool = createBackgroundOutput(manager);
-    const result = await tool.execute(
+    const { content: result } = await tool.execute(
       {
         task_id: completedTask.sessionID,
         full_session: false,
@@ -243,7 +243,7 @@ describe("createBackgroundOutput", () => {
     });
 
     const tool = createBackgroundOutput(manager);
-    const result = await tool.execute({ task_id: "missing_task" }, {} as any);
+    const { content: result } = await tool.execute({ task_id: "missing_task" }, {} as any);
 
     expect(result).toContain("Task not found");
   });
@@ -265,7 +265,7 @@ describe("createBackgroundOutput", () => {
     });
 
     const tool = createBackgroundOutput(manager);
-    const result = await tool.execute(
+    const { content: result } = await tool.execute(
       { task_id: runningTask.sessionID, full_session: true } as any,
       {} as any
     );
@@ -286,15 +286,15 @@ describe("createBackgroundOutput", () => {
     const manager = createMockOutputManager(completedTask, {
       getTaskMessages: mock(() =>
         Promise.resolve([
-          { info: { role: "assistant" }, parts: [{ type: "text", text: "the real result" }] },
-          { info: { role: "assistant" }, parts: [{ type: "tool" }, { type: "step-finish" }] },
-          { info: { role: "assistant" }, parts: [{ type: "tool" }] },
+          { type: "assistant", content: [{ type: "text", text: "the real result" }] },
+          { type: "assistant", content: [{ type: "tool", name: "read", state: { status: "completed", input: {}, content: [] } }] },
+          { type: "assistant", content: [{ type: "tool", name: "read", state: { status: "completed", input: {}, content: [] } }] },
         ])
       ),
     });
 
     const tool = createBackgroundOutput(manager);
-    const result = await tool.execute({ task_id: completedTask.sessionID }, {} as any);
+    const { content: result } = await tool.execute({ task_id: completedTask.sessionID }, {} as any);
 
     expect(result).toContain("the real result");
     expect(result).not.toContain("No text output");
@@ -311,7 +311,7 @@ describe("createBackgroundOutput", () => {
     });
 
     const tool = createBackgroundOutput(manager);
-    const result = await tool.execute({ task_id: completedTask.sessionID }, {} as any);
+    const { content: result } = await tool.execute({ task_id: completedTask.sessionID }, {} as any);
 
     expect(result).toContain("captured at completion");
     expect(manager.getTaskMessages).not.toHaveBeenCalled();
