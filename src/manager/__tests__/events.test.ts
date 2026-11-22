@@ -49,23 +49,28 @@ function makeCallbacks(task: BackgroundTask) {
 }
 
 const normalMessages = [
-  { info: { role: "user" }, parts: [{ type: "text", text: "do the work" }] },
+  { type: "user", text: "do the work" },
   {
-    info: { role: "assistant", time: { created: 1, completed: 2 } },
-    parts: [{ type: "text", text: "done" }],
+    type: "assistant",
+    content: [{ type: "text", text: "done" }],
+    time: { created: 1, completed: 2 },
   },
+  { type: "idle", outcome: "succeeded" },
 ];
 
 const abortedMessages = [
-  { info: { role: "user" }, parts: [{ type: "text", text: "do the work" }] },
+  { type: "user", text: "do the work" },
   {
-    info: {
-      role: "assistant",
-      error: { name: "MessageAbortedError" },
-      time: { created: 1, completed: 2 },
-    },
-    parts: [{ type: "text", text: "partial work" }],
+    type: "assistant",
+    content: [{ type: "text", text: "partial work" }],
+    time: { created: 1, completed: 2 },
   },
+  { type: "idle", outcome: "interrupted" },
+];
+
+const failedMessages = [
+  { type: "user", text: "do the work" },
+  { type: "idle", outcome: "failed", error: { message: "provider error" } },
 ];
 
 describe("handleEvent", () => {
@@ -74,7 +79,7 @@ describe("handleEvent", () => {
     const { calls, callbacks } = makeCallbacks(task);
 
     await handleEvent(
-      { type: "tui.command.execute", properties: { command: "session.interrupt" } },
+      { type: "tui.command.execute", data: { command: "session.interrupt" } },
       callbacks
     );
 
@@ -87,7 +92,7 @@ describe("handleEvent", () => {
     const { calls, callbacks } = makeCallbacks(task);
 
     await handleEvent(
-      { type: "tui.command.execute", properties: { command: "session.switch" } },
+      { type: "tui.command.execute", data: { command: "session.switch" } },
       callbacks
     );
 
@@ -95,31 +100,30 @@ describe("handleEvent", () => {
     expect(task.status).toBe("running");
   });
 
-  test("marks a manually aborted task cancelled from session.error", async () => {
+  test("records the error when the run failed", async () => {
     const task = makeTask();
     const { calls, callbacks } = makeCallbacks(task);
 
     await handleEvent(
+      { type: "session.idle", data: { sessionID: task.sessionID } },
       {
-        type: "session.error",
-        properties: { sessionID: task.sessionID, error: { name: "MessageAbortedError" } },
-      },
-      callbacks
+        ...callbacks,
+        getTaskMessages: async () => failedMessages,
+      }
     );
 
-    expect(task.status).toBe("cancelled");
-    expect(task.error).toBe("stopped manually");
-    expect(calls.events).toEqual(["task.cancelled"]);
+    expect(task.status).toBe("error");
+    expect(task.error).toBe("provider error");
+    expect(calls.events).toEqual(["task.error"]);
     expect(calls.notified).toEqual([task]);
-    expect(calls.persisted).toEqual([task]);
   });
 
-  test("marks an aborted task cancelled on idle instead of completed", async () => {
+  test("marks an interrupted task cancelled on idle instead of completed", async () => {
     const task = makeTask();
     const { calls, callbacks } = makeCallbacks(task);
 
     await handleEvent(
-      { type: "session.idle", properties: { sessionID: task.sessionID } },
+      { type: "session.idle", data: { sessionID: task.sessionID } },
       {
         ...callbacks,
         getTaskMessages: async () => abortedMessages,
@@ -137,7 +141,7 @@ describe("handleEvent", () => {
     const { calls, callbacks } = makeCallbacks(task);
 
     await handleEvent(
-      { type: "session.idle", properties: { sessionID: task.sessionID } },
+      { type: "session.idle", data: { sessionID: task.sessionID } },
       {
         ...callbacks,
         getTaskMessages: async () => normalMessages,
