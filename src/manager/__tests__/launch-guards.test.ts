@@ -44,23 +44,23 @@ function makeTask(overrides: Partial<BackgroundTask> = {}): BackgroundTask {
 // =============================================================================
 
 describe("listAvailableAgents", () => {
-  test("reads the SDK result envelope", async () => {
-    const client = {
-      app: { agents: async () => ({ data: [{ name: "athena" }, { name: "build" }] }) },
+  test("reads the V2 agent list envelope", async () => {
+    const ctx = {
+      agent: { list: async () => ({ data: [{ name: "athena" }, { name: "build" }] }) },
     };
-    expect(await listAvailableAgents(client as never)).toEqual(["athena", "build"]);
+    expect(await listAvailableAgents(ctx as never)).toEqual(["athena", "build"]);
   });
 
   test("accepts a bare array result", async () => {
-    const client = { app: { agents: async () => [{ name: "athena" }] } };
-    expect(await listAvailableAgents(client as never)).toEqual(["athena"]);
+    const ctx = { agent: { list: async () => [{ name: "athena" }] } };
+    expect(await listAvailableAgents(ctx as never)).toEqual(["athena"]);
   });
 
   test("returns null when the API is unavailable or fails", async () => {
     expect(await listAvailableAgents({} as never)).toBeNull();
     const throwing = {
-      app: {
-        agents: async () => {
+      agent: {
+        list: async () => {
           throw new Error("not implemented");
         },
       },
@@ -69,13 +69,13 @@ describe("listAvailableAgents", () => {
   });
 
   test("returns null for an empty list so launches are not blocked blindly", async () => {
-    const client = { app: { agents: async () => ({ data: [] }) } };
-    expect(await listAvailableAgents(client as never)).toBeNull();
+    const ctx = { agent: { list: async () => ({ data: [] }) } };
+    expect(await listAvailableAgents(ctx as never)).toBeNull();
   });
 });
 
 // =============================================================================
-// launchTask — agent validation
+// launchTask - agent validation
 // =============================================================================
 
 describe("launchTask agent validation", () => {
@@ -90,12 +90,12 @@ describe("launchTask agent validation", () => {
 
   test("rejects an agent the project cannot launch, before creating a session", async () => {
     let created = false;
-    const client = {
-      app: { agents: async () => ({ data: [{ name: "athena" }] }) },
+    const ctx = {
+      agent: { list: async () => ({ data: [{ name: "athena" }] }) },
       session: {
         create: async () => {
           created = true;
-          return { data: { id: "ses_child" } };
+          return { id: "ses_child" };
         },
       },
     };
@@ -104,7 +104,7 @@ describe("launchTask agent validation", () => {
       launchTask(
         baseInput,
         new Map(),
-        client as never,
+        ctx as never,
         () => "batch_1",
         () => {},
         () => {},
@@ -118,24 +118,20 @@ describe("launchTask agent validation", () => {
   });
 
   test("launches when the agent is available", async () => {
-    const client = {
-      app: { agents: async () => ({ data: [{ name: "athena" }] }) },
+    const ctx = {
+      agent: { list: async () => ({ data: [{ name: "athena" }] }) },
       session: {
-        create: async () => ({ data: { id: "ses_child" } }),
-        get: async () => ({
-          data: { model: { providerID: "opencode-go", id: "deepseek-v4.1-flash" } },
-        }),
-        status: async () => ({ data: {} }),
-        messages: async () => ({ data: [] }),
-        promptAsync: async () => ({}),
+        create: async () => ({ id: "ses_child" }),
+        get: async () => ({ model: { providerID: "opencode-go", id: "deepseek-v4.1-flash" } }),
+        context: async () => [],
+        prompt: async () => ({}),
       },
-      config: { get: async () => ({ data: { agent: {} } }) },
     };
 
     const task = await launchTask(
       { ...baseInput, agent: "athena" },
       new Map(),
-      client as never,
+      ctx as never,
       () => "batch_1",
       () => {},
       () => {},
@@ -150,23 +146,22 @@ describe("launchTask agent validation", () => {
 });
 
 // =============================================================================
-// watchPromptStart — silent prompt failure watchdog
+// watchPromptStart - silent prompt failure watchdog
 // =============================================================================
 
 describe("watchPromptStart", () => {
   test("fails the task when the session stays empty", async () => {
     const task = makeTask();
     const notified: BackgroundTask[] = [];
-    const client = {
+    const ctx = {
       session: {
-        messages: async () => ({ data: [] }),
-        status: async () => ({ data: {} }),
+        context: async () => [],
       },
     };
 
     await watchPromptStart(
       task,
-      client as never,
+      ctx as never,
       { notifyParentSession: (t) => notified.push(t) },
       { timeoutMs: 60, pollMs: 10 }
     );
@@ -180,16 +175,15 @@ describe("watchPromptStart", () => {
 
   test("does nothing when the first message lands", async () => {
     const task = makeTask({ agent: "athena" });
-    const client = {
+    const ctx = {
       session: {
-        messages: async () => ({ data: [{ info: { role: "user" }, parts: [] }] }),
-        status: async () => ({ data: {} }),
+        context: async () => [{ type: "user", text: "hi" }],
       },
     };
 
     await watchPromptStart(
       task,
-      client as never,
+      ctx as never,
       {
         notifyParentSession: () => {
           throw new Error("should not notify");
@@ -202,39 +196,19 @@ describe("watchPromptStart", () => {
     expect(task.error).toBeUndefined();
   });
 
-  test("does nothing while the session is busy, even with no message yet", async () => {
-    const task = makeTask({ agent: "athena" });
-    const client = {
-      session: {
-        messages: async () => ({ data: [] }),
-        status: async () => ({ data: { ses_child: { type: "busy" } } }),
-      },
-    };
-
-    await watchPromptStart(
-      task,
-      client as never,
-      { notifyParentSession: () => {} },
-      { timeoutMs: 120, pollMs: 10 }
-    );
-
-    expect(task.status).toBe("running");
-  });
-
   test("fails the task when the session is deleted right after creation", async () => {
     const task = makeTask();
-    const client = {
+    const ctx = {
       session: {
-        messages: async () => {
-          throw new Error("Error fetching messages: Session not found: ses_child");
+        context: async () => {
+          throw new Error("Session not found: ses_child");
         },
-        status: async () => ({ data: {} }),
       },
     };
 
     await watchPromptStart(
       task,
-      client as never,
+      ctx as never,
       { notifyParentSession: () => {} },
       { timeoutMs: 120, pollMs: 10 }
     );
@@ -245,18 +219,17 @@ describe("watchPromptStart", () => {
 
   test("does not judge when the session cannot be read for another reason", async () => {
     const task = makeTask();
-    const client = {
+    const ctx = {
       session: {
-        messages: async () => {
+        context: async () => {
           throw new Error("ECONNRESET");
         },
-        status: async () => ({ data: {} }),
       },
     };
 
     await watchPromptStart(
       task,
-      client as never,
+      ctx as never,
       { notifyParentSession: () => {} },
       { timeoutMs: 120, pollMs: 10 }
     );
@@ -266,19 +239,18 @@ describe("watchPromptStart", () => {
 
   test("leaves a task that completed during the wait alone", async () => {
     const task = makeTask({ agent: "athena" });
-    const client = {
+    const ctx = {
       session: {
-        messages: async () => {
+        context: async () => {
           task.status = "completed";
-          return { data: [] };
+          return [];
         },
-        status: async () => ({ data: {} }),
       },
     };
 
     await watchPromptStart(
       task,
-      client as never,
+      ctx as never,
       { notifyParentSession: () => {} },
       { timeoutMs: 100, pollMs: 10 }
     );
