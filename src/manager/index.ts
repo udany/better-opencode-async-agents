@@ -17,7 +17,12 @@ import type {
 } from "../types";
 import { handleEvent, startEventSubscription } from "./events";
 import { filterMessages } from "./messages";
-import { notifyParentSession, recordTaskReport, resetNotificationState } from "./notifications";
+import {
+  notifyParentSession,
+  notifyTaskParked,
+  recordTaskReport,
+  resetNotificationState,
+} from "./notifications";
 import { pollRunningTasks, startPolling, stopPolling, updateTaskProgress } from "./polling";
 import {
   cancelTask,
@@ -769,6 +774,7 @@ export class BackgroundManager {
         clearAllTasks: () => this.clearAllTasks(),
         getTasksArray: () => this.getAllTasks(),
         notifyParentSession: (task) => this.notifyParentSession(task),
+        notifyParkedParentSession: (task) => notifyTaskParked(task, this.ctx),
         persistTask: (task) => void this.persistTask(task),
         emitTaskEvent: (eventType, task) => this.emitTaskEvent(eventType, task),
         getTaskMessages: (sessionID) => this.getTaskMessages(sessionID),

@@ -15,6 +15,7 @@ const NOTIFY_PRIORITY: Record<NotifyKind, number> = {
 interface NotifyState {
   scheduledKind?: NotifyKind;
   sentKind?: NotifyKind;
+  parkedNoticeSent?: boolean;
   timer?: ReturnType<typeof setTimeout>;
   cleanupTimer?: ReturnType<typeof setTimeout>;
   report?: { sentAt: number; message: string };
@@ -22,6 +23,24 @@ interface NotifyState {
 
 const notifyStateMap = new Map<string, NotifyState>();
 const RECENT_REPORT_WINDOW_MS = 30_000;
+
+/** Tell the parent that an idle task has no confirmed outcome and can be resumed. */
+export async function notifyTaskParked(task: BackgroundTask, ctx: OpencodeClient): Promise<void> {
+  const state = notifyStateMap.get(task.sessionID) ?? {};
+  if (state.parkedNoticeSent) return;
+  state.parkedNoticeSent = true;
+  notifyStateMap.set(task.sessionID, state);
+
+  try {
+    await ctx.session.prompt({
+      sessionID: task.parentSessionID,
+      text: `Task ${shortId(task.sessionID)} (${task.description}) is idle, but no terminal outcome or final result could be confirmed. It remains resumable; resume or nudge it to continue.`,
+      delivery: "steer",
+    });
+  } catch {
+    // Do not fail task handling when the parent session cannot be notified.
+  }
+}
 
 // =============================================================================
 // Notification Functions

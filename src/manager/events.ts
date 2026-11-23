@@ -61,6 +61,7 @@ export async function handleEvent(
     clearAllTasks: () => void;
     getTasksArray: () => BackgroundTask[];
     notifyParentSession: (task: BackgroundTask) => void;
+    notifyParkedParentSession?: (task: BackgroundTask) => void | Promise<void>;
     persistTask: (task: BackgroundTask) => void;
     emitTaskEvent?: (
       eventType: "task.completed" | "task.error" | "task.cancelled",
@@ -69,8 +70,15 @@ export async function handleEvent(
     getTaskMessages?: (sessionID: string) => Promise<TaskMessage[]>;
   }
 ): Promise<void> {
-  const { clearAllTasks, getTasksArray, notifyParentSession, persistTask, emitTaskEvent, getTaskMessages } =
-    callbacks;
+  const {
+    clearAllTasks,
+    getTasksArray,
+    notifyParentSession,
+    notifyParkedParentSession,
+    persistTask,
+    emitTaskEvent,
+    getTaskMessages,
+  } = callbacks;
   const data = event.data ?? {};
 
   // NOTE: task bookkeeping is deliberately NOT tied to TUI key commands.
@@ -119,6 +127,7 @@ async function finishTaskFromEvent(
   callbacks: {
     getTasksArray: () => BackgroundTask[];
     notifyParentSession: (task: BackgroundTask) => void;
+    notifyParkedParentSession?: (task: BackgroundTask) => void | Promise<void>;
     persistTask: (task: BackgroundTask) => void;
     emitTaskEvent?: (
       eventType: "task.completed" | "task.error" | "task.cancelled",
@@ -127,7 +136,14 @@ async function finishTaskFromEvent(
     getTaskMessages?: (sessionID: string) => Promise<TaskMessage[]>;
   }
 ): Promise<void> {
-  const { getTasksArray, notifyParentSession, persistTask, emitTaskEvent, getTaskMessages } = callbacks;
+  const {
+    getTasksArray,
+    notifyParentSession,
+    notifyParkedParentSession,
+    persistTask,
+    emitTaskEvent,
+    getTaskMessages,
+  } = callbacks;
   const data = event.data ?? {};
   const sessionID = data.sessionID as string | undefined;
   if (!sessionID) return;
@@ -164,7 +180,10 @@ async function finishTaskFromEvent(
     }
   }
 
-  if (!outcome) return;
+  if (!outcome) {
+    if (event.type === "session.idle") await notifyParkedParentSession?.(task);
+    return;
+  }
   // A history read can overlap a later resume or another terminal event.
   if (task.status !== "running" && task.status !== "resumed") return;
 

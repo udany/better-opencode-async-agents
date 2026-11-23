@@ -25,6 +25,7 @@ function makeCallbacks(task: BackgroundTask) {
   const calls = {
     cleared: 0,
     notified: [] as BackgroundTask[],
+    parked: [] as BackgroundTask[],
     persisted: [] as BackgroundTask[],
     events: [] as string[],
   };
@@ -37,6 +38,9 @@ function makeCallbacks(task: BackgroundTask) {
       getTasksArray: () => [task],
       notifyParentSession: (t: BackgroundTask) => {
         calls.notified.push(t);
+      },
+      notifyParkedParentSession: (t: BackgroundTask) => {
+        calls.parked.push(t);
       },
       persistTask: (t: BackgroundTask) => {
         calls.persisted.push(t);
@@ -152,6 +156,27 @@ describe("handleEvent", () => {
     expect(task.result).toBe("done");
     expect(calls.events).toEqual(["task.completed"]);
     expect(calls.notified).toEqual([task]);
+  });
+
+  test("surfaces idle without an outcome while keeping the task resumable", async () => {
+    const task = makeTask({ lastPromptMessageID: "prompt_1" });
+    const { calls, callbacks } = makeCallbacks(task);
+
+    await handleEvent(
+      { type: "session.idle", data: { sessionID: task.sessionID } },
+      {
+        ...callbacks,
+        getTaskMessages: async () => [
+          { id: "prompt_1", type: "user", text: "do the work" },
+          { id: "assistant_1", type: "assistant", content: [{ type: "text", text: "partial" }] },
+        ],
+      }
+    );
+
+    expect(task.status).toBe("running");
+    expect(calls.parked).toEqual([task]);
+    expect(calls.notified).toHaveLength(0);
+    expect(calls.events).toHaveLength(0);
   });
 
   test("notifies exactly once when the same completion event is delivered twice", async () => {

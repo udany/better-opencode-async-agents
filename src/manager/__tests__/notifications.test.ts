@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import type { BackgroundTask } from "../../types";
-import { notifyParentSession, resetNotificationState } from "../notifications";
+import { notifyParentSession, notifyTaskParked, resetNotificationState } from "../notifications";
 import { BackgroundManager } from "../index";
 import { shortId } from "../../helpers";
 
@@ -40,12 +40,37 @@ function makeTask(overrides: Partial<BackgroundTask> = {}): BackgroundTask {
 const waitForNotification = () => new Promise((resolve) => setTimeout(resolve, 250));
 
 afterEach(() => {
-  for (const id of ["ses_notify123456", "ses_report123456"]) {
+  for (const id of ["ses_notify123456", "ses_report123456", "ses_parked123456"]) {
     resetNotificationState(id);
   }
 });
 
 describe("task notifications", () => {
+  test("notifies once when a task is idle without an outcome, then permits completion", async () => {
+    const task = makeTask({
+      sessionID: "ses_parked123456",
+      status: "completed",
+    });
+    const prompts: Array<{ text?: string }> = [];
+    const ctx = {
+      session: {
+        prompt: async (input: { text?: string }) => {
+          prompts.push(input);
+        },
+      },
+    };
+
+    await notifyTaskParked(task, ctx as never);
+    await notifyTaskParked(task, ctx as never);
+    notifyParentSession(task, ctx as never);
+    await waitForNotification();
+
+    expect(prompts).toHaveLength(2);
+    expect(prompts[0]?.text).toContain("no terminal outcome or final result could be confirmed");
+    expect(prompts[0]?.text).toContain("remains resumable");
+    expect(prompts[1]?.text).toContain("Status: completed");
+  });
+
   test.each(["completed", "error", "cancelled"] as const)(
     "reports only facts for a %s task",
     async (status) => {
