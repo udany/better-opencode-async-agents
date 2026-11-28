@@ -15,6 +15,8 @@
 //   wipe   deleting one parent's session must not silence another parent's
 //          running child (it used to interrupt it and drop every task)
 //   steer  a message to a finished task starts a new turn
+//   reload a rebuild replaces the plugin mid-run; a child that was already
+//          running must still report when it finishes (this case rebuilds dist)
 //
 // The agent files and the task records land in `.temp/lab`, which is ignored by
 // git; the run leaves `trace.jsonl` there so a failure can be read after the
@@ -37,7 +39,7 @@ const PORT = Number(process.env.LAB_PORT ?? 4778);
 const args = process.argv.slice(2);
 const keep = args.includes("--keep");
 const requested = args.filter((a) => !a.startsWith("--"));
-const cases = requested.length > 0 ? requested : ["smoke", "wipe", "steer"];
+const cases = requested.length > 0 ? requested : ["smoke", "wipe", "steer", "reload"];
 
 // ---------------------------------------------------------------------------
 // Lab setup
@@ -167,6 +169,26 @@ const isNotice = (m) =>
 const notices = async (sid) => (await messages(sid)).filter(isNotice);
 const count = async (sid) => (await messages(sid)).length;
 const tasks = () => (existsSync(path.join(STORAGE, "tasks.json")) ? JSON.parse(readFileSync(path.join(STORAGE, "tasks.json"), "utf8")) : {});
+
+function traceLineCount() {
+	return existsSync(TRACE) ? readFileSync(TRACE, "utf8").split("\n").filter(Boolean).length : 0;
+}
+
+function traceSince(mark) {
+	if (!existsSync(TRACE)) return [];
+	return readFileSync(TRACE, "utf8")
+		.split("\n")
+		.filter(Boolean)
+		.slice(mark)
+		.map((line) => {
+			try {
+				return JSON.parse(line);
+			} catch {
+				return null;
+			}
+		})
+		.filter(Boolean);
+}
 
 const waitIdleAfter = (sid, minLength, label, timeout = 180_000) =>
 	waitFor(
@@ -315,6 +337,44 @@ async function caseSteer() {
 	await expectNotice(parent, "steer: notice after the steered turn", before);
 }
 
+async function caseReload() {
+	log("case reload: a rebuild mid-run must not lose a child that was already running");
+	const tag = Date.now().toString(36).slice(-5);
+	const parent = await newParent("reload");
+	const launched = await launch(parent, {
+		agent: "labworker",
+		description: `HOT${tag}`,
+		prompt: "Run this exact shell command: Start-Sleep -Seconds 40 . Then reply DONE.",
+	});
+	if (!launched) {
+		record(false, "reload: task recorded");
+		return;
+	}
+	const [child] = launched;
+	await waitFor(async () => (await messages(child)).some((m) => m.type === "assistant"), {
+		label: "running child started",
+		timeout: 90_000,
+	});
+
+	const traceMark = traceLineCount();
+	// Rebuild the artifact the running instance loads. This is what a developer
+	// does between changes, and it replaces the plugin in a live process.
+	execSync("bun run build", { cwd: ROOT, stdio: "ignore" });
+	log("dist rebuilt");
+	await sleep(4000);
+
+	// Whether a running instance sets the plugin up again after a change is the
+	// host's behaviour, not this plugin's contract: observed once (4s after a
+	// build) and not observed once. Record it as a fact and assert only what the
+	// plugin owes — that a child which was already running still reports.
+	const reloaded = traceSince(traceMark).some((e) => e.ev === "plugin.setup");
+	log(`reload observed after rebuild: ${reloaded ? "yes" : "no"}`);
+
+	const before = (await notices(parent)).length;
+	await waitIdleAfter(child, 0, "child idle after rebuild", 240_000);
+	await expectNotice(parent, "reload: notice after the rebuild", before);
+}
+
 // ---------------------------------------------------------------------------
 // Run
 
@@ -333,6 +393,7 @@ try {
 		if (name === "smoke") smokeResult = await caseSmoke();
 		else if (name === "wipe") await caseWipe();
 		else if (name === "steer") await caseSteer();
+		else if (name === "reload") await caseReload();
 		else throw new Error(`unknown case ${name}`);
 	}
 } finally {

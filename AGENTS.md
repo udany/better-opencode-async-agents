@@ -22,21 +22,24 @@ All documentation files are sourced from: `https://github.com/anomalyco/opencode
 
 ## Development Constraints
 
-### Plugin Hot-Reload Limitation
-**IMPORTANT**: After making changes to the plugin code and running `bun run build`, OpenCode must be **restarted** for the plugin changes to take effect. The plugin is loaded at OpenCode startup and does not support hot-reload.
+### A rebuild can reload a running plugin
+**Measured 2026-11-28**: after `bun run build`, a running OpenCode 2 instance can dispose the plugin and set it up again in the same process — the trace showed `events.subscription.disposed`, `plugin.setup` and `manager.constructed` within 2 ms, no restart, same pid. The same build in a second instance produced no reload, so the trigger is not established; do not rely on either behaviour.
 
-`dist/` is gitignored and is the only artifact OpenCode loads, so a source fix that was never rebuilt keeps behaving like the old code. Every build writes `dist/build-info.json` and the plugin prints it at setup:
+Two consequences, both true whether or not a reload fires:
+
+- **A new manager starts with an empty task list**, so a child that was already running is unknown to it. Tasks are reloaded from disk when an event or a tool names them (`resolveTask` in `events.ts`), which is why a child launched before a rebuild still reaches its parent when it finishes.
+- **The running code is whatever `dist/` holds at that moment.** `dist/` is gitignored, so a source fix that was never rebuilt is invisible at runtime and keeps behaving like the old code. `bun run build` also writes `dist/build-info.json`, and the plugin prints it at setup:
 
 ```
-[bgagent] better-opencode-async-agents@0.10.0 30f07f4 built 2026-11-28T21:25:15.603Z
+[bgagent] better-opencode-async-agents@0.10.0 08775da built 2026-11-28T21:37:08.608Z
 ```
 
-If that line names an older commit than the fix you are testing, the fix is not running.
+If that line names an older commit than the fix you are testing, the fix is not running. Read it in the server log (`opencode serve --print-logs`) rather than assuming.
 
 Steps to test plugin changes:
 1. Make code changes
-2. Run `npm run build`
-3. **Restart OpenCode** (the host application)
+2. Run `bun run build`
+3. Check the plugin's setup line names the build you just made
 4. Test the updated functionality
 
 ### Verifying that a parent is notified
