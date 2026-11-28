@@ -41,11 +41,18 @@ describe("bgagent_steer", () => {
     expect(result).toContain("Task not found");
   });
 
-  test("returns error when task is not running", async () => {
+  test("sends to a finished task instead of refusing", async () => {
+    // The session outlives the turn: "completed" describes how the last turn
+    // ended, so a message to a finished agent starts a new turn.
     const task = createMockTask({ status: "completed" });
-    const tool = createBackgroundSteer(makeManager(task));
-    const { content: result } = await tool.execute({ task_id: task.sessionID, message: "hi" }, {} as any);
-    expect(result).toContain("cannot be steered");
+    const manager = makeManager(task);
+    const tool = createBackgroundSteer(manager);
+    const { content: result } = await tool.execute(
+      { task_id: task.sessionID, message: "one more thing" },
+      {} as any
+    );
+    expect(result).toContain("Steering message sent");
+    expect(manager.steerTask).toHaveBeenCalledWith(task, "one more thing", undefined);
   });
 
   test("steers a running task", async () => {

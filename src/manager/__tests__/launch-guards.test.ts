@@ -277,7 +277,6 @@ describe("child completion", () => {
     await pollRunningTasks(
       {} as never,
       tasks,
-      null,
       async () => {},
       () => {},
       () => {},
@@ -297,7 +296,6 @@ describe("child completion", () => {
     await pollRunningTasks(
       {} as never,
       tasks,
-      null,
       async () => {},
       () => {},
       () => {},

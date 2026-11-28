@@ -49,7 +49,11 @@ function getHomeDir(): string {
 }
 
 const HOME_DIR = getHomeDir();
-export const STORAGE_DIR = `${HOME_DIR}/.opencode/plugins/better-opencode-async-agents`;
+// `BGAGENT_STORAGE_DIR` isolates a test instance's task records from the user's
+// real ones. Everything else keeps the default location.
+export const STORAGE_DIR =
+  process.env.BGAGENT_STORAGE_DIR?.trim() ||
+  `${HOME_DIR}/.opencode/plugins/better-opencode-async-agents`;
 export const TASKS_FILE = `${STORAGE_DIR}/tasks.json`;
 
 // =============================================================================

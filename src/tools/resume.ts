@@ -98,6 +98,9 @@ export async function executeResume(
     setTaskStatus(task, "resumed");
     // Drop the previous turn's captured result so output reflects the new turn.
     task.result = undefined;
+    // A completedAt left over from the previous turn would be persisted beside
+    // status "resumed" and make the record claim an end it never reached.
+    task.completedAt = undefined;
   }
   // Until the new prompt is queued, no old idle record may complete this turn.
   task.lastPromptMessageID = undefined;

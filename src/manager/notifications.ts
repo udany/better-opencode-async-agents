@@ -1,9 +1,16 @@
 import { shortId } from "../helpers";
+import { trace, traceError, traceTask } from "../trace";
 import type { BackgroundTask, OpencodeClient } from "../types";
 
 // =============================================================================
 // Notification Deduplication State
 // =============================================================================
+//
+// A notice is owed once per finished turn, not once per task. The earlier rule
+// ("never send this kind twice for this session") survived a resume, because the
+// state was only cleared by a timer, and it silenced every turn after the first
+// one the task ever finished. Turn identity is what a notice is really about:
+// the task keeps its session, and each resume starts a new turn.
 
 type NotifyKind = "completed" | "error" | "cancelled";
 const NOTIFY_PRIORITY: Record<NotifyKind, number> = {
@@ -13,23 +20,52 @@ const NOTIFY_PRIORITY: Record<NotifyKind, number> = {
 };
 
 interface NotifyState {
+  /** The turn this state describes: resume count plus the prompt that began it. */
+  turn?: string;
   scheduledKind?: NotifyKind;
   sentKind?: NotifyKind;
-  parkedNoticeSent?: boolean;
+  parkedTurn?: string;
   timer?: ReturnType<typeof setTimeout>;
-  cleanupTimer?: ReturnType<typeof setTimeout>;
   report?: { sentAt: number; message: string };
 }
 
 const notifyStateMap = new Map<string, NotifyState>();
 const RECENT_REPORT_WINDOW_MS = 30_000;
 
+/**
+ * Identifies the turn a task is finishing.
+ *
+ * `lastPromptMessageID` is the message the turn started from, so it changes on
+ * every resume and steer. `resumeCount` covers a turn whose prompt id could not
+ * be read, and a task that never resumed keeps the constant "0:-".
+ */
+function turnKey(task: BackgroundTask): string {
+  return `${task.resumeCount}:${task.lastPromptMessageID ?? "-"}`;
+}
+
+/** Returns the state for this task's current turn, discarding an older turn's. */
+function stateForTurn(task: BackgroundTask): NotifyState {
+  const turn = turnKey(task);
+  const existing = notifyStateMap.get(task.sessionID) ?? {};
+  if (existing.turn === turn) return existing;
+
+  // A new turn starts with a clean notice record; a recent child report is
+  // still worth carrying so the notice does not repeat what the parent read.
+  if (existing.timer) clearTimeout(existing.timer);
+  const fresh: NotifyState = { turn, report: existing.report };
+  notifyStateMap.set(task.sessionID, fresh);
+  return fresh;
+}
+
 /** Tell the parent that an idle task has no confirmed outcome and can be resumed. */
 export async function notifyTaskParked(task: BackgroundTask, ctx: OpencodeClient): Promise<void> {
-  const state = notifyStateMap.get(task.sessionID) ?? {};
-  if (state.parkedNoticeSent) return;
-  state.parkedNoticeSent = true;
-  notifyStateMap.set(task.sessionID, state);
+  const state = stateForTurn(task);
+  if (state.parkedTurn === state.turn) {
+    trace("notify.parked.skip", { reason: "already-sent-for-turn", ...traceTask(task) });
+    return;
+  }
+  state.parkedTurn = state.turn;
+  trace("notify.parked.send", { ...traceTask(task), parent: task.parentSessionID.slice(0, 14) });
 
   try {
     await ctx.session.prompt({
@@ -37,8 +73,10 @@ export async function notifyTaskParked(task: BackgroundTask, ctx: OpencodeClient
       text: `Task ${shortId(task.sessionID)} (${task.description}) is idle, but no terminal outcome or final result could be confirmed. It remains resumable; resume or nudge it to continue.`,
       delivery: "steer",
     });
-  } catch {
+    trace("notify.parked.sent", { ...traceTask(task) });
+  } catch (error) {
     // Do not fail task handling when the parent session cannot be notified.
+    traceError("notify.parked.error", error, traceTask(task));
   }
 }
 
@@ -58,16 +96,36 @@ export function notifyParentSession(
   const kind: NotifyKind =
     task.status === "error" ? "error" : task.status === "cancelled" ? "cancelled" : "completed";
 
-  const state = notifyStateMap.get(task.sessionID) ?? {};
+  const state = stateForTurn(task);
 
-  // Already sent this kind → skip entirely
-  if (state.sentKind === kind) return;
+  trace("notify.enter", {
+    ...traceTask(task),
+    kind,
+    turn: state.turn,
+    parent: task.parentSessionID.slice(0, 14),
+    sentKind: state.sentKind,
+    scheduledKind: state.scheduledKind,
+    parkedTurn: state.parkedTurn,
+    hasTimer: Boolean(state.timer),
+  });
 
-  // Already sent a higher-priority kind → skip
-  if (state.sentKind && NOTIFY_PRIORITY[state.sentKind] >= NOTIFY_PRIORITY[kind]) return;
+  // Already sent this kind for this turn → skip entirely
+  if (state.sentKind === kind) {
+    trace("notify.skip", { reason: "same-kind-sent", kind, ...traceTask(task) });
+    return;
+  }
+
+  // Already sent a higher-priority kind for this turn → skip
+  if (state.sentKind && NOTIFY_PRIORITY[state.sentKind] >= NOTIFY_PRIORITY[kind]) {
+    trace("notify.skip", { reason: "higher-kind-sent", kind, sentKind: state.sentKind });
+    return;
+  }
 
   // Already scheduled this kind → skip (timer will fire)
-  if (state.scheduledKind === kind) return;
+  if (state.scheduledKind === kind) {
+    trace("notify.skip", { reason: "same-kind-scheduled", kind });
+    return;
+  }
 
   // Higher priority incoming: cancel existing scheduled timer
   if (
@@ -81,10 +139,12 @@ export function notifyParentSession(
   }
 
   // If something of equal or lower priority is already scheduled, skip
-  if (state.scheduledKind && NOTIFY_PRIORITY[state.scheduledKind] >= NOTIFY_PRIORITY[kind]) return;
+  if (state.scheduledKind && NOTIFY_PRIORITY[state.scheduledKind] >= NOTIFY_PRIORITY[kind]) {
+    trace("notify.skip", { reason: "queued-kind-scheduled", kind, scheduledKind: state.scheduledKind });
+    return;
+  }
 
   state.scheduledKind = kind;
-  notifyStateMap.set(task.sessionID, state);
   // --- DEDUPLICATION GUARD END ---
 
   const duration = formatDuration(
@@ -117,6 +177,7 @@ export function notifyParentSession(
     state.sentKind = kind;
     state.timer = undefined;
     state.scheduledKind = undefined;
+    trace("notify.timer.fire", { kind, ...traceTask(task), parent: task.parentSessionID.slice(0, 14) });
 
     try {
       // Send one factual status message to the parent session.
@@ -125,17 +186,15 @@ export function notifyParentSession(
         text: notification,
         delivery: "steer",
       });
-    } catch {
+      trace("notify.sent", { kind, ...traceTask(task) });
+    } catch (error) {
       // Ignore notification errors
+      traceError("notify.send.error", error, { kind, ...traceTask(task) });
     }
-
-    // Clean up state after a delay (allow for resume resets)
-    state.cleanupTimer = setTimeout(() => {
-      notifyStateMap.delete(task.sessionID);
-    }, 5000);
   }, 200);
 
   state.timer = timer;
+  trace("notify.scheduled", { kind, ...traceTask(task) });
 }
 
 /** Records a child report so its nearby completion notice adds only new facts. */
@@ -143,6 +202,7 @@ export function recordTaskReport(taskSessionID: string, message: string): void {
   const state = notifyStateMap.get(taskSessionID) ?? {};
   state.report = { sentAt: Date.now(), message: message.trim() };
   notifyStateMap.set(taskSessionID, state);
+  trace("notify.report.recorded", { task: taskSessionID.slice(0, 14), chars: message.trim().length });
 }
 
 /**
@@ -154,14 +214,25 @@ export function resetNotificationState(taskSessionID: string, preserveReport = f
   if (state?.timer) {
     clearTimeout(state.timer);
   }
-  if (state?.cleanupTimer) {
-    clearTimeout(state.cleanupTimer);
-  }
   if (preserveReport && state?.report) {
     notifyStateMap.set(taskSessionID, { report: state.report });
   } else {
     notifyStateMap.delete(taskSessionID);
   }
+  trace("notify.state.reset", {
+    task: taskSessionID.slice(0, 14),
+    preserveReport,
+    hadState: Boolean(state),
+    hadSentKind: state?.sentKind,
+    hadParkedTurn: state?.parkedTurn,
+  });
+}
+
+/** Forgets a task entirely, e.g. when its session was deleted. */
+export function forgetTaskNotifications(taskSessionID: string): void {
+  const state = notifyStateMap.get(taskSessionID);
+  if (state?.timer) clearTimeout(state.timer);
+  notifyStateMap.delete(taskSessionID);
 }
 
 /**

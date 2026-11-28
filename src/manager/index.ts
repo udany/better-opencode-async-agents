@@ -3,6 +3,7 @@ import { BGAGENT_CHILD_BLOCKED } from "../constants";
 import { currentRunOutcome, lastMessageOutcome, setTaskStatus, shortId } from "../helpers";
 import { ERROR_MESSAGES, SUCCESS_MESSAGES } from "../prompts";
 import { getPersistedTask, loadTasks, saveTask } from "../storage";
+import { trace, traceError, traceTask } from "../trace";
 import type {
   BackgroundTask,
   FilteredMessage,
@@ -18,6 +19,7 @@ import type {
 import { handleEvent, startEventSubscription } from "./events";
 import { filterMessages } from "./messages";
 import {
+  forgetTaskNotifications,
   notifyParentSession,
   notifyTaskParked,
   recordTaskReport,
@@ -89,12 +91,12 @@ export class BackgroundManager {
   private eventAbort?: () => void;
   private currentBatchId: string | null = null;
   private tasks: Map<string, BackgroundTask> = new Map();
-  private originalParentSessionID: string | null = null;
   private taskEventListeners: TaskEventCallback[] = [];
 
   constructor(ctx: Plugin.Context) {
     this.ctx = ctx;
     this.directory = ctx.location.directory;
+    trace("manager.constructed", { directory: this.directory, traceFile: process.env.BGAGENT_TRACE });
     this.startEventSubscription();
     // Load persisted tasks asynchronously (fire and forget on startup)
     this.loadPersistedTasks();
@@ -145,6 +147,12 @@ export class BackgroundManager {
       // Note: We don't load into memory on startup to keep memory lean.
       // Tasks are loaded lazily via getTask() when needed.
       // This just validates the file is readable.
+      trace("manager.persisted.loaded", {
+        count: Object.keys(persisted).length,
+        states: Object.entries(persisted).map(
+          ([id, t]) => `${id.slice(4, 12)}:${t.status}:r${t.resumeCount ?? 0}`
+        ),
+      });
       console.log(
         `[opencode-background-task MANAGER] Loaded ${Object.keys(persisted).length} persisted tasks from disk`
       );
@@ -163,9 +171,6 @@ export class BackgroundManager {
       this.tasks,
       this.ctx,
       () => this.getOrCreateBatchId(),
-      (sessionID) => {
-        this.originalParentSessionID = sessionID;
-      },
       () => this.startPolling(),
       (t) => this.notifyParentSession(t),
       (eventType, t) => this.emitTaskEvent(eventType, t),
@@ -174,6 +179,7 @@ export class BackgroundManager {
 
     // Emit task created event for HTTP API
     this.emitTaskEvent("task.created", task);
+    trace("task.launched", { ...traceTask(task), parent: task.parentSessionID.slice(0, 14) });
 
     return task;
   }
@@ -229,8 +235,11 @@ export class BackgroundManager {
    * Does NOT delete from disk - tasks remain resumable.
    */
   clearAllTasks(): void {
+    trace("tasks.clear", {
+      taskCount: this.tasks.size,
+      states: this.getAllTasks().map((t) => `${t.sessionID.slice(4, 12)}:${t.status}`),
+    });
     clearAllTasks(this.tasks, this.ctx, () => this.stopPolling());
-    this.originalParentSessionID = null;
     // Note: Does NOT delete from disk per design doc
   }
 
@@ -375,12 +384,15 @@ export class BackgroundManager {
         const task = reconstructTask(id, persisted);
         // Add to memory cache
         this.tasks.set(id, task);
+        trace("task.reloaded.from.disk", { ...traceTask(task) });
         return task;
       }
-    } catch {
+    } catch (error) {
       // Ignore disk read errors
+      traceError("task.reload.error", error, { task: id.slice(0, 14) });
     }
 
+    trace("task.lookup.miss", { task: id.slice(0, 14) });
     return undefined;
   }
 
@@ -619,6 +631,11 @@ export class BackgroundManager {
     });
     task.lastPromptMessageID = queuedPrompt.id;
     await this.persistTask(task);
+    trace("resume.prompt.queued", {
+      ...traceTask(task),
+      queuedId: queuedPrompt?.id,
+      returnedKeys: Object.keys(queuedPrompt ?? {}),
+    });
   }
 
   // ===========================================================================
@@ -626,11 +643,28 @@ export class BackgroundManager {
   // ===========================================================================
 
   /**
-   * Sends a steering message to a running/resumed task (fire-and-forget).
+   * Sends a steering message to a task (fire-and-forget).
    * The task's agent reads it at its next step and changes course.
-   * Does NOT touch completion state — the task keeps working and completes on its own.
+   *
+   * A finished task is revived into a new turn instead of refusing: the session
+   * is the durable thing and "completed" only records how the last turn ended,
+   * so a message to a finished agent is a message to a live agent that happens
+   * to be idle. `resume` does the same thing; the two tools differ in what they
+   * say, not in what a new turn costs.
    */
   async steerTask(task: BackgroundTask, message: string, model?: ModelRef): Promise<void> {
+    const wasActive = task.status === "running" || task.status === "resumed";
+    if (!wasActive) {
+      task.status = "resumed";
+      task.completedAt = undefined;
+      task.result = undefined;
+      task.resumeCount++;
+      trace("steer.revived", traceTask(task));
+    }
+    // Until the new prompt is queued, no idle record may complete this turn.
+    task.lastPromptMessageID = undefined;
+    task.lastCompletionCheckAt = undefined;
+
     resetNotificationState(task.sessionID);
     if (model) {
       task.model = model;
@@ -646,6 +680,11 @@ export class BackgroundManager {
     });
     task.lastPromptMessageID = queuedPrompt.id;
     await this.persistTask(task);
+    trace("steer.prompt.queued", {
+      ...traceTask(task),
+      queuedId: queuedPrompt?.id,
+      returnedKeys: Object.keys(queuedPrompt ?? {}),
+    });
   }
 
   /**
@@ -730,7 +769,6 @@ export class BackgroundManager {
     await pollRunningTasks(
       this.ctx,
       this.tasks,
-      this.originalParentSessionID,
       (task) => this.updateTaskProgressWithEvent(task),
       (task) => this.notifyParentSession(task),
       () => this.clearAllTasks(),
@@ -771,8 +809,10 @@ export class BackgroundManager {
   private startEventSubscription(): void {
     this.eventAbort = startEventSubscription(this.ctx, (event) =>
       handleEvent(event, {
-        clearAllTasks: () => this.clearAllTasks(),
         getTasksArray: () => this.getAllTasks(),
+        resolveTask: (sessionID) => this.getTaskWithFallback(sessionID),
+        dropTask: (sessionID) => this.dropTask(sessionID),
+        dropTasksForParent: (parentSessionID) => this.dropTasksForParent(parentSessionID),
         notifyParentSession: (task) => this.notifyParentSession(task),
         notifyParkedParentSession: (task) => notifyTaskParked(task, this.ctx),
         persistTask: (task) => void this.persistTask(task),
@@ -780,5 +820,30 @@ export class BackgroundManager {
         getTaskMessages: (sessionID) => this.getTaskMessages(sessionID),
       })
     );
+  }
+
+  /**
+   * Forgets one task without disturbing the others. Used when the task's parent
+   * session is deleted: the children of every other parent keep running.
+   */
+  private dropTask(sessionID: string): void {
+    const task = this.tasks.get(sessionID);
+    this.tasks.delete(sessionID);
+    forgetTaskNotifications(sessionID);
+    trace("task.dropped", {
+      task: sessionID.slice(0, 14),
+      status: task?.status,
+      remaining: this.tasks.size,
+    });
+    const stillActive = this.getAllTasks().some(
+      (t) => t.status === "running" || t.status === "resumed"
+    );
+    if (!stillActive) this.stopPolling();
+  }
+
+  private dropTasksForParent(parentSessionID: string): void {
+    for (const [sessionID, task] of [...this.tasks]) {
+      if (task.parentSessionID === parentSessionID) this.dropTask(sessionID);
+    }
   }
 }

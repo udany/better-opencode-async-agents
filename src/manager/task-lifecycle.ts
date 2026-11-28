@@ -12,6 +12,7 @@ import {
   parseModelRef,
   setTaskStatus,
 } from "../helpers";
+import { trace, traceError, traceTask } from "../trace";
 import {
   ERROR_MESSAGES,
   INTERACTIVE_INSTRUCTIONS,
@@ -197,7 +198,6 @@ export async function launchTask(
   tasks: Map<string, BackgroundTask>,
   ctx: OpencodeClient,
   getOrCreateBatchId: () => string,
-  setOriginalParentSessionID: (sessionID: string | null) => void,
   startPolling: () => void,
   notifyParentSession: (task: BackgroundTask) => void,
   emitTaskEvent?: (
@@ -309,8 +309,6 @@ export async function launchTask(
   };
 
   // Track original parent session to detect session changes
-  setOriginalParentSessionID(input.parentSessionID);
-
   tasks.set(task.sessionID, task);
 
   // Persist task to disk immediately to ensure it's available
@@ -332,6 +330,12 @@ export async function launchTask(
     const queuedPrompt = await ctx.session.prompt({ sessionID, text: promptText });
     task.lastPromptMessageID = queuedPrompt.id;
     await persistTask?.(task);
+    trace("launch.prompt.queued", {
+      ...traceTask(task),
+      queuedId: queuedPrompt?.id,
+      returnedKeys: Object.keys(queuedPrompt ?? {}),
+      parent: task.parentSessionID.slice(0, 14),
+    });
   } catch (error) {
     const existingTask = tasks.get(task.sessionID);
     if (existingTask) {

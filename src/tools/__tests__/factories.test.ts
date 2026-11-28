@@ -152,7 +152,7 @@ describe("tool factories", () => {
       };
       const tool = createBackgroundCancel(mockManager);
 
-      expect(tool.description).toContain("Cancel a running background task");
+      expect(tool.description).toContain("Cancel an active background task");
     });
 
     test("returns error when task not found", async () => {

@@ -75,11 +75,14 @@ Note: full_session works for both running and completed tasks. For running tasks
 Use this to stop all running background agents and clear the task list.
 This is useful when you want to start fresh or cancel all pending work.`,
 
-  backgroundSteer: `Send a steering message to a RUNNING background task.
+  backgroundSteer: `Send a message to a background task.
 
-The task's agent reads it at its next step and changes course. Use this to:
+A running task reads it at its next step and changes course. A finished task
+starts a new turn with it, exactly as bgagent_task(resume: …) would: the session
+is still there, and "completed" only records how the previous turn ended. Use it to:
 - Redirect an agent that is going the wrong way
 - Request a compact status report ("give status report: what's done, what's left?")
+- Hand a finished agent one more piece of work
 
 Does NOT pollute your context with the task's full history — if instructed,
 the child replies via bgagent_report with a short summary.
@@ -193,6 +196,8 @@ export const ERROR_MESSAGES = {
 
   // Launch validation errors
   agentRequired: "Agent parameter is required. Specify which agent to use.",
+  descriptionRequired:
+    "Description parameter is required when launching a task. It titles the session and names the task in later notices.",
   promptRequired: "Prompt is required when resuming a task",
   /**
    * The agent name does not exist (or is disabled) in this project. OpenCode answers
@@ -229,8 +234,6 @@ export const ERROR_MESSAGES = {
   fetchMessagesFailed: (errMsg: string) => `Error fetching messages: ${errMsg}`,
 
   // Steer / progress / report errors
-  onlyRunningCanSteer: (status: string) =>
-    `Task cannot be steered (status: ${status}). Only running or resumed tasks can be steered.`,
   steerFailed: (message: string) => `Error steering task: ${message}`,
   progressFailed: (message: string) => `Error getting progress: ${message}`,
   reportFailed: (message: string) => `Error sending report: ${message}`,

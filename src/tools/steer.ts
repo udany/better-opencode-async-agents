@@ -41,10 +41,8 @@ export function createBackgroundSteer(manager: {
         const task = await manager.getTaskWithFallback(resolved);
         if (!task) return ERROR_MESSAGES.taskNotFoundWithHint(args.task_id);
 
-        if (task.status !== "running" && task.status !== "resumed") {
-          return ERROR_MESSAGES.onlyRunningCanSteer(task.status);
-        }
-
+        // A finished task is not a refusal: the session is still there and the
+        // message starts a new turn. Only a deleted session stops this.
         let model: ModelRef | undefined;
         if (args.model) {
           try {

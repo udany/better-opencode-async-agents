@@ -6,6 +6,7 @@ import {
   WAITING_FRAME_INTERVAL,
 } from "../constants";
 import { currentRunOutcome, lastMessageOutcome, setTaskStatus } from "../helpers";
+import { trace, traceError, traceTask } from "../trace";
 import type { BackgroundTask, OpencodeClient, TaskMessage, TaskPhase } from "../types";
 import { captureTaskResultFromMessages } from "./task-lifecycle";
 
@@ -28,6 +29,7 @@ export function startPolling(
   pollFn: () => void
 ): Timer | undefined {
   if (pollingInterval) return pollingInterval;
+  trace("poll.start", { intervalMs: POLLING_INTERVAL_MS });
 
   return setInterval(() => {
     pollFn();
@@ -40,6 +42,7 @@ export function startPolling(
  * Clears the polling interval.
  */
 export function stopPolling(pollingInterval: Timer | undefined): void {
+  trace("poll.stop", { hadInterval: Boolean(pollingInterval) });
   if (pollingInterval) {
     clearInterval(pollingInterval);
   }
@@ -57,7 +60,6 @@ export function stopPolling(pollingInterval: Timer | undefined): void {
 export async function pollRunningTasks(
   ctx: OpencodeClient,
   tasks: Map<string, BackgroundTask>,
-  originalParentSessionID: string | null,
   updateTaskProgress: (task: BackgroundTask) => Promise<void>,
   notifyParentSession: (task: BackgroundTask) => void,
   clearAllTasks: () => void,
@@ -72,24 +74,14 @@ export async function pollRunningTasks(
 ): Promise<void> {
   try {
     const now = Date.now();
+    traceTick(getTasksArray());
 
-    // Check if any parent session no longer exists - if so, clear all tasks
-    // Only check after tasks have been running for at least 3 seconds (grace period)
-    const runningTasks = getTasksArray().filter((t) => t.status === "running");
-    const oldestRunningTask = runningTasks.reduce((oldest, t) => {
-      const startTime = new Date(t.startedAt).getTime();
-      return startTime < oldest ? startTime : oldest;
-    }, Date.now());
-    const taskAge = now - oldestRunningTask;
-
-    if (taskAge > 3000 && originalParentSessionID) {
-      try {
-        await ctx.session.get({ sessionID: originalParentSessionID });
-      } catch {
-        clearAllTasks();
-        return;
-      }
-    }
+    // The parent-readability check that used to live here called
+    // `clearAllTasks()` on any read failure. One failed request for one
+    // session therefore stopped polling and dropped every task in the process,
+    // which silenced notifications for children that were still running. A
+    // deleted parent is handled by its own `session.deleted` event, and that
+    // event drops only the tasks that parent launched.
 
     for (const task of tasks.values()) {
       if (task.status !== "running" && task.status !== "resumed") continue;
@@ -117,7 +109,8 @@ export async function pollRunningTasks(
       let messages: TaskMessage[];
       try {
         messages = await getTaskMessages(task.sessionID);
-      } catch {
+      } catch (error) {
+        traceError("poll.messages.error", error, traceTask(task));
         await updateTaskProgress(task);
         continue;
       }
@@ -130,6 +123,14 @@ export async function pollRunningTasks(
         : task.resumeCount === 0
           ? lastMessageOutcome(messages)
           : undefined;
+      const last = messages[messages.length - 1];
+      trace("poll.classified", {
+        ...traceTask(task),
+        messageCount: messages.length,
+        lastType: last?.type,
+        lastOutcome: last?.outcome,
+        outcome: outcome ?? "none",
+      });
 
       if (outcome === "interrupted") {
         setTaskStatus(task, "cancelled", {
@@ -192,12 +193,28 @@ export async function pollRunningTasks(
     });
 
     if (!hasActiveOrRecentTasks) {
+      trace("poll.loop.end", { reason: "no-active-or-recent-tasks" });
       stopPolling();
       return;
     }
-  } catch {
+  } catch (error) {
     // Ignore polling errors
+    traceError("poll.error", error);
   }
+}
+
+/** Heartbeat throttle: one poll summary every 5s, not one per 100ms tick. */
+let lastTickTraceAt = 0;
+
+function traceTick(tasks: BackgroundTask[]): void {
+  const now = Date.now();
+  if (now - lastTickTraceAt < 5000) return;
+  lastTickTraceAt = now;
+  trace("poll.tick", {
+    taskCount: tasks.length,
+    active: tasks.filter((t) => t.status === "running" || t.status === "resumed").length,
+    states: tasks.map((t) => `${t.sessionID.slice(4, 12)}:${t.status}:r${t.resumeCount}`),
+  });
 }
 
 /**

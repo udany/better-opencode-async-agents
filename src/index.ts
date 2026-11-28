@@ -20,6 +20,24 @@ import {
 export type { BackgroundTask, BackgroundTaskStatus, TaskProgress, LaunchInput } from "./types";
 
 import { BGAGENT_CHILD_BLOCKED } from "./constants";
+import { trace } from "./trace";
+
+/**
+ * Reads the stamp written by `scripts/write-build-info.mjs` next to the bundle.
+ *
+ * Loaded plugins run from `dist/`, so a source fix that was never rebuilt keeps
+ * behaving like the old code. Printing this at setup makes that visible.
+ */
+async function readBuildInfo(): Promise<Record<string, unknown> | null> {
+  try {
+    return (await Bun.file(new URL("./build-info.json", import.meta.url)).json()) as Record<
+      string,
+      unknown
+    >;
+  } catch {
+    return null;
+  }
+}
 
 /**
  * OpenCode Background Agent Plugin
@@ -32,6 +50,11 @@ export default Plugin.define({
   async setup(ctx) {
     const instanceId = randomUUID();
     const instanceName = path.basename(ctx.location.directory);
+    const build = await readBuildInfo();
+    trace("plugin.setup", { instanceId, directory: ctx.location.directory, build });
+    console.log(
+      `[bgagent] ${build ? `${build.name}@${build.version} ${build.sha ?? "no-git"}${build.dirty ? "+dirty" : ""} built ${build.builtAt}` : "build stamp missing"}`
+    );
     const manager = new BackgroundManager(ctx);
 
     // Start HTTP Status API server

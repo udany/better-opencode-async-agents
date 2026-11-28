@@ -57,9 +57,9 @@ export function createBackgroundTask(manager: TaskManager): V2ToolDefinition {
         .describe(
           "Launch an interactive session: the user can see it and message it directly. It is NOT auto-completed when idle; it completes only when the agent calls bgagent_finish."
         ),
-      description: tool.schema.string().nonoptional(),
+      description: tool.schema.string().optional(),
       prompt: tool.schema.string().nonoptional(),
-      agent: tool.schema.string().nonoptional(),
+      agent: tool.schema.string().optional(),
     },
     async execute(
       args: {
@@ -68,9 +68,9 @@ export function createBackgroundTask(manager: TaskManager): V2ToolDefinition {
         model?: string;
         prefix?: string;
         interactive?: boolean;
-        description: string;
+        description?: string;
         prompt: string;
-        agent: string;
+        agent?: string;
       },
       toolContext
     ) {
@@ -105,9 +105,9 @@ async function handleResumeMode(
   args: {
     resume?: string;
     model?: string;
-    description: string;
+    description?: string;
     prompt: string;
-    agent: string;
+    agent?: string;
   },
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   toolContext: any
@@ -170,15 +170,21 @@ async function handleLaunchMode(
     model?: string;
     prefix?: string;
     interactive?: boolean;
-    description: string;
+    description?: string;
     prompt: string;
-    agent: string;
+    agent?: string;
   },
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   toolContext: any
 ): Promise<string> {
   if (!args.agent || args.agent.trim() === "") {
     return ERROR_MESSAGES.agentRequired;
+  }
+  // A launched task needs a description: it titles the session and names the
+  // task in every later notice. Resume ignores both, which is why they are
+  // optional in the schema and required only here.
+  if (!args.description || args.description.trim() === "") {
+    return ERROR_MESSAGES.descriptionRequired;
   }
 
   try {

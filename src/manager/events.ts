@@ -1,4 +1,5 @@
 import { currentRunOutcome, lastMessageOutcome, setTaskStatus } from "../helpers";
+import { trace, traceError, traceTask } from "../trace";
 import type { BackgroundTask, OpencodeClient, TaskMessage } from "../types";
 import { captureTaskResultFromMessages } from "./task-lifecycle";
 
@@ -11,6 +12,28 @@ type PluginEvent = {
   data?: Record<string, unknown>;
 };
 
+export interface EventCallbacks {
+  getTasksArray: () => BackgroundTask[];
+  /**
+   * Loads a task that this process does not hold in memory. After a restart the
+   * task map starts empty, so without this every event for a still-running task
+   * is dropped and its parent is never told.
+   */
+  resolveTask?: (sessionID: string) => Promise<BackgroundTask | undefined>;
+  /** Removes one task from memory without touching any other task. */
+  dropTask?: (sessionID: string) => void;
+  /** Removes the tasks launched by one parent session. */
+  dropTasksForParent?: (parentSessionID: string) => void;
+  notifyParentSession: (task: BackgroundTask) => void;
+  notifyParkedParentSession?: (task: BackgroundTask) => void | Promise<void>;
+  persistTask: (task: BackgroundTask) => void;
+  emitTaskEvent?: (
+    eventType: "task.completed" | "task.error" | "task.cancelled",
+    task: BackgroundTask
+  ) => void;
+  getTaskMessages?: (sessionID: string) => Promise<TaskMessage[]>;
+}
+
 /**
  * Starts the event subscription to listen for session events.
  * V2 exposes the public event stream as an async iterable; the returned
@@ -21,10 +44,14 @@ export function startEventSubscription(
   handleEvent: (event: PluginEvent) => void | Promise<void>
 ): () => void {
   const controller = new AbortController();
+  let attempt = 0;
 
   const run = async (): Promise<void> => {
     while (!controller.signal.aborted) {
+      attempt++;
+      trace("events.subscribe.attempt", { attempt });
       try {
+        trace("events.subscribed", { attempt });
         for await (const event of ctx.event.subscribe({
           signal: controller.signal,
           types: [
@@ -37,17 +64,39 @@ export function startEventSubscription(
         })) {
           await handleEvent(event as unknown as PluginEvent);
         }
-      } catch {
+        trace("events.stream.ended", { attempt });
+      } catch (error) {
         // Stream ended or failed; retry below unless the plugin unloaded.
+        traceError("events.stream.error", error, { attempt });
       }
 
       if (controller.signal.aborted) return;
+      trace("events.resubscribe", { attempt, waitMs: 1000 });
       await new Promise((resolve) => setTimeout(resolve, 1000));
     }
+    trace("events.subscription.aborted", { attempt });
   };
 
   void run();
-  return () => controller.abort();
+  return () => {
+    trace("events.subscription.disposed", { attempt });
+    controller.abort();
+  };
+}
+
+/** Finds the task a session event refers to, loading it from disk if needed. */
+async function findTask(
+  sessionID: string,
+  callbacks: EventCallbacks
+): Promise<BackgroundTask | undefined> {
+  const inMemory = callbacks.getTasksArray().find((t) => t.sessionID === sessionID);
+  if (inMemory) return inMemory;
+
+  const loaded = await callbacks.resolveTask?.(sessionID);
+  if (loaded) {
+    trace("events.task.recovered", { ...traceTask(loaded), session: sessionID.slice(0, 14) });
+  }
+  return loaded;
 }
 
 /**
@@ -55,30 +104,7 @@ export function startEventSubscription(
  * Primary completion detection uses session.execution terminal events.
  * session.idle remains a fallback for SDK versions that emit only idle.
  */
-export async function handleEvent(
-  event: PluginEvent,
-  callbacks: {
-    clearAllTasks: () => void;
-    getTasksArray: () => BackgroundTask[];
-    notifyParentSession: (task: BackgroundTask) => void;
-    notifyParkedParentSession?: (task: BackgroundTask) => void | Promise<void>;
-    persistTask: (task: BackgroundTask) => void;
-    emitTaskEvent?: (
-      eventType: "task.completed" | "task.error" | "task.cancelled",
-      task: BackgroundTask
-    ) => void;
-    getTaskMessages?: (sessionID: string) => Promise<TaskMessage[]>;
-  }
-): Promise<void> {
-  const {
-    clearAllTasks,
-    getTasksArray,
-    notifyParentSession,
-    notifyParkedParentSession,
-    persistTask,
-    emitTaskEvent,
-    getTaskMessages,
-  } = callbacks;
+export async function handleEvent(event: PluginEvent, callbacks: EventCallbacks): Promise<void> {
   const data = event.data ?? {};
 
   // NOTE: task bookkeeping is deliberately NOT tied to TUI key commands.
@@ -89,31 +115,40 @@ export async function handleEvent(
   if (event.type === "session.deleted") {
     const sessionID = data.sessionID as string | undefined;
     if (!sessionID) return;
+    trace("events.session.deleted", {
+      session: sessionID.slice(0, 14),
+      taskCount: callbacks.getTasksArray().length,
+    });
 
-    // Check if this is a parent session being deleted
-    const affectedTasks = getTasksArray().filter((t) => t.parentSessionID === sessionID);
-    if (affectedTasks.length > 0) {
-      clearAllTasks();
+    // Only the tasks this session launched stop being observable. Dropping the
+    // whole map here used to abort every running child in the process because
+    // one unrelated session was deleted from the UI.
+    const affected = callbacks.getTasksArray().filter((t) => t.parentSessionID === sessionID);
+    if (affected.length > 0) {
+      trace("events.parent.deleted", {
+        parent: sessionID.slice(0, 14),
+        dropped: affected.map((t) => t.sessionID.slice(4, 12)),
+      });
+      for (const task of affected) callbacks.dropTask?.(task.sessionID);
       return;
     }
 
     // Also handle if it's a background task's session
-    const task = getTasksArray().find((t) => t.sessionID === sessionID);
+    const task = await findTask(sessionID, callbacks);
     if (!task) return;
 
-    if (task.status === "running") {
+    if (task.status === "running" || task.status === "resumed") {
       setTaskStatus(task, "cancelled", {
         error: "Session deleted",
-        persistFn: persistTask,
-        emitFn: emitTaskEvent,
+        persistFn: callbacks.persistTask,
+        emitFn: callbacks.emitTaskEvent,
       });
     }
     return;
   }
 
-  if (event.type === "session.idle") {
-    await finishTaskFromEvent(event, callbacks);
-  } else if (
+  if (
+    event.type === "session.idle" ||
     event.type === "session.execution.succeeded" ||
     event.type === "session.execution.failed" ||
     event.type === "session.execution.interrupted"
@@ -124,17 +159,7 @@ export async function handleEvent(
 
 async function finishTaskFromEvent(
   event: PluginEvent,
-  callbacks: {
-    getTasksArray: () => BackgroundTask[];
-    notifyParentSession: (task: BackgroundTask) => void;
-    notifyParkedParentSession?: (task: BackgroundTask) => void | Promise<void>;
-    persistTask: (task: BackgroundTask) => void;
-    emitTaskEvent?: (
-      eventType: "task.completed" | "task.error" | "task.cancelled",
-      task: BackgroundTask
-    ) => void;
-    getTaskMessages?: (sessionID: string) => Promise<TaskMessage[]>;
-  }
+  callbacks: EventCallbacks
 ): Promise<void> {
   const {
     getTasksArray,
@@ -146,11 +171,32 @@ async function finishTaskFromEvent(
   } = callbacks;
   const data = event.data ?? {};
   const sessionID = data.sessionID as string | undefined;
+  trace("events.received", {
+    type: event.type,
+    session: sessionID,
+    reason: typeof data.reason === "string" ? data.reason : undefined,
+    taskCount: getTasksArray().length,
+  });
   if (!sessionID) return;
 
-  const task = getTasksArray().find((candidate) => candidate.sessionID === sessionID);
-  if (!task || task.kind === "interactive") return;
-  if (task.status !== "running" && task.status !== "resumed") return;
+  const task = await findTask(sessionID, callbacks);
+  if (!task) {
+    // The session the event names is not a task here and is not on disk as one.
+    trace("events.task.missing", {
+      session: sessionID.slice(0, 14),
+      type: event.type,
+      knownTasks: getTasksArray().map((t) => t.sessionID.slice(0, 14)),
+    });
+    return;
+  }
+  if (task.kind === "interactive") {
+    trace("events.skip", { reason: "interactive", ...traceTask(task), type: event.type });
+    return;
+  }
+  if (task.status !== "running" && task.status !== "resumed") {
+    trace("events.skip", { reason: "not-active", ...traceTask(task), type: event.type });
+    return;
+  }
 
   let outcome: "succeeded" | "failed" | "interrupted" | undefined;
   if (event.type === "session.execution.succeeded") {
@@ -173,19 +219,36 @@ async function finishTaskFromEvent(
           : task.resumeCount === 0
             ? lastMessageOutcome(messages)
             : undefined;
+        const last = messages[messages.length - 1];
+        const promptIndex = task.lastPromptMessageID
+          ? messages.findIndex((m) => m.id === task.lastPromptMessageID && m.type === "user")
+          : -1;
+        trace("events.classified", {
+          ...traceTask(task),
+          messageCount: messages.length,
+          lastType: last?.type,
+          lastOutcome: last?.outcome,
+          promptIndex,
+          outcome: outcome ?? "none",
+        });
       }
-    } catch {
+    } catch (error) {
       // The event still establishes that execution ended. A missing history
       // read can hide the final text, but must not hide the completion notice.
+      traceError("events.messages.error", error, traceTask(task));
     }
   }
 
   if (!outcome) {
+    trace("events.parked", { ...traceTask(task), type: event.type });
     if (event.type === "session.idle") await notifyParkedParentSession?.(task);
     return;
   }
   // A history read can overlap a later resume or another terminal event.
-  if (task.status !== "running" && task.status !== "resumed") return;
+  if (task.status !== "running" && task.status !== "resumed") {
+    trace("events.skip", { reason: "finished-during-read", ...traceTask(task), outcome });
+    return;
+  }
 
   if (outcome === "interrupted") {
     setTaskStatus(task, "cancelled", {
@@ -214,5 +277,6 @@ async function finishTaskFromEvent(
     if (messages) captureTaskResultFromMessages(task, messages);
     setTaskStatus(task, "completed", { persistFn: persistTask, emitFn: emitTaskEvent });
   }
+  trace("events.terminal", { ...traceTask(task), outcome, source: event.type });
   notifyParentSession(task);
 }
