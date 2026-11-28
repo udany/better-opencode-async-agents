@@ -70,6 +70,7 @@ function reconstructTask(sessionID: string, persisted: PersistedTask): Backgroun
     error: persisted.error,
     result: persisted.result,
     lastPromptMessageID: persisted.lastPromptMessageID,
+    progress: persisted.progress,
     batchId: persisted.batchId ?? "",
     resumeCount: persisted.resumeCount ?? 0,
     isForked: persisted.isForked ?? false,
