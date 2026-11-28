@@ -52,6 +52,7 @@
   },
   "scripts": {
     "build": "bun build src/index.ts --outdir dist --format esm --sourcemap=linked --external=bonjour-service",
+    "postbuild": "bun scripts/write-build-info.mjs",
     "build:types": "tsc --emitDeclarationOnly",
     "build:dashboard": "cd dashboard && bun install && bunx vite build",
     "build:all": "rm -rf dist && bun run build && bun run build:types && bun run build:dashboard && cp -r dashboard/dist dist/dashboard",
