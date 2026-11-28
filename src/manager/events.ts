@@ -1,8 +1,7 @@
-import { currentRunOutcome, lastMessageOutcome, setTaskStatus } from "../helpers";
+import { countToolCalls, currentRunOutcome, lastMessageOutcome, setTaskStatus } from "../helpers";
 import { trace, traceError, traceTask } from "../trace";
 import type { BackgroundTask, OpencodeClient, TaskMessage } from "../types";
 import { captureTaskResultFromMessages } from "./task-lifecycle";
-
 // =============================================================================
 // Event Handling Functions
 // =============================================================================
@@ -277,6 +276,9 @@ async function finishTaskFromEvent(
     if (messages) captureTaskResultFromMessages(task, messages);
     setTaskStatus(task, "completed", { persistFn: persistTask, emitFn: emitTaskEvent });
   }
+  // The notice is meant to be factual. A task loaded from disk carries the tool
+  // count from its last save, which is stale for a turn that ran tools after it.
+  if (messages?.length && task.progress) task.progress.toolCalls = countToolCalls(messages);
   trace("events.terminal", { ...traceTask(task), outcome, source: event.type });
   notifyParentSession(task);
 }

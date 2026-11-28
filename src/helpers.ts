@@ -190,6 +190,18 @@ export function formatTaskStatus(task: BackgroundTask): string {
   );
 }
 
+/** Counts the tool calls a session's messages contain, so a notice reports a true number. */
+export function countToolCalls(messages: TaskMessage[]): number {
+  let count = 0;
+  for (const message of messages) {
+    if (message.type !== "assistant") continue;
+    for (const part of message.content ?? []) {
+      if (part.type === "tool") count++;
+    }
+  }
+  return count;
+}
+
 /**
  * The outcome recorded on the newest `idle` message, when the session has one.
  *

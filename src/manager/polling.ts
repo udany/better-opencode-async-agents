@@ -5,7 +5,7 @@ import {
   WAITING_FRAMES,
   WAITING_FRAME_INTERVAL,
 } from "../constants";
-import { currentRunOutcome, lastMessageOutcome, setTaskStatus } from "../helpers";
+import { countToolCalls, currentRunOutcome, lastMessageOutcome, setTaskStatus } from "../helpers";
 import { trace, traceError, traceTask } from "../trace";
 import type { BackgroundTask, OpencodeClient, TaskMessage, TaskPhase } from "../types";
 import { captureTaskResultFromMessages } from "./task-lifecycle";
@@ -131,6 +131,7 @@ export async function pollRunningTasks(
         lastOutcome: last?.outcome,
         outcome: outcome ?? "none",
       });
+      if (outcome && task.progress) task.progress.toolCalls = countToolCalls(messages);
 
       if (outcome === "interrupted") {
         setTaskStatus(task, "cancelled", {
