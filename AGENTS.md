@@ -23,13 +23,33 @@ All documentation files are sourced from: `https://github.com/anomalyco/opencode
 ## Development Constraints
 
 ### Plugin Hot-Reload Limitation
-**IMPORTANT**: After making changes to the plugin code and running `npm run build`, OpenCode must be **restarted** for the plugin changes to take effect. The plugin is loaded at OpenCode startup and does not support hot-reload.
+**IMPORTANT**: After making changes to the plugin code and running `bun run build`, OpenCode must be **restarted** for the plugin changes to take effect. The plugin is loaded at OpenCode startup and does not support hot-reload.
+
+`dist/` is gitignored and is the only artifact OpenCode loads, so a source fix that was never rebuilt keeps behaving like the old code. Every build writes `dist/build-info.json` and the plugin prints it at setup:
+
+```
+[bgagent] better-opencode-async-agents@0.10.0 30f07f4 built 2026-11-28T21:25:15.603Z
+```
+
+If that line names an older commit than the fix you are testing, the fix is not running.
 
 Steps to test plugin changes:
 1. Make code changes
 2. Run `npm run build`
 3. **Restart OpenCode** (the host application)
 4. Test the updated functionality
+
+### Verifying that a parent is notified
+`bun scripts/verify-notifications.mjs [smoke|wipe|steer]` boots its own `opencode serve` in `.temp/lab` with its own task file, runs small agents against it and checks the parent conversation for the notice. It exits non-zero on failure and leaves `trace.jsonl` beside the log. Run it after any change to completion, notification or session-deletion handling.
+
+### What the plugin host does not provide
+Two facts cost a day of blindness, and both are invisible until measured:
+
+- **No synchronous `node:fs`.** `appendFileSync` and `writeFileSync` are `undefined` inside the plugin host; a write that depends on them fails silently. `Bun.write(fullPath, content)` works.
+- **`console.warn` is dropped.** `console.log` reaches the server log (`opencode serve --print-logs`), `console.warn` does not — so a failure reported with `warn` looks like a failure that never happened.
+
+### Tracing a run
+Set `BGAGENT_TRACE` to a file path and the plugin records one JSON line per lifecycle event: subscription start and end, every event received, the task lookup and its result, the outcome it classified, the notification decision and its reason, and every place tasks are dropped. `BGAGENT_STORAGE_DIR` moves the task records somewhere else, which is how a test run avoids the user's real tasks.
 
 <!--MRP-META-PROMPT-->
 ## MRP (Model Routine Protocol)
