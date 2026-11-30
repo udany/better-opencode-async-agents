@@ -22,6 +22,13 @@ All documentation files are sourced from: `https://github.com/anomalyco/opencode
 
 ## Development Constraints
 
+### One instance per directory
+**Measured 2026-11-30**: a single OpenCode process held two plugin instances for the same directory — two status servers (ports 5165 and 5167), the same task in both managers — and every finished turn was announced once per instance, which the parent saw as two or three identical notices arriving seconds apart. The host can set a plugin up again without tearing the previous setup down.
+
+`src/instance-registry.ts` keeps one instance per directory on `globalThis`, because a module-level variable is reset by exactly the event that creates the duplicate. A second `setup` for a directory stops the first instance's server and manager before taking over; the replaced instance's own disposal is a no-op afterwards.
+
+A duplicate that survives into an already-running process cannot be stopped by the new code — the stale instance was registered by the old code — so clearing it needs one process restart.
+
 ### A rebuild can reload a running plugin
 **Measured 2026-11-28**: after `bun run build`, a running OpenCode 2 instance can dispose the plugin and set it up again in the same process — the trace showed `events.subscription.disposed`, `plugin.setup` and `manager.constructed` within 2 ms, no restart, same pid. The same build in a second instance produced no reload, so the trigger is not established; do not rely on either behaviour.
 

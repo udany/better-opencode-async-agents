@@ -20,6 +20,7 @@ import {
 export type { BackgroundTask, BackgroundTaskStatus, TaskProgress, LaunchInput } from "./types";
 
 import { BGAGENT_CHILD_BLOCKED } from "./constants";
+import { claimInstance } from "./instance-registry";
 import { trace } from "./trace";
 
 /**
@@ -68,9 +69,12 @@ export default Plugin.define({
       server?.stop();
       manager.dispose();
     };
-    process.on("SIGINT", cleanup);
-    process.on("SIGTERM", cleanup);
-    process.on("exit", cleanup);
+    // A second setup for the same directory must stop the first instance, not
+    // run beside it: two managers announce the same finished turn twice.
+    const release = claimInstance(ctx.location.directory, cleanup);
+    process.on("SIGINT", release);
+    process.on("SIGTERM", release);
+    process.on("exit", release);
 
     await ctx.tool.transform((editor) => {
       editor.add(createBackgroundTask(manager));
@@ -105,10 +109,10 @@ export default Plugin.define({
     });
 
     return () => {
-      process.off("SIGINT", cleanup);
-      process.off("SIGTERM", cleanup);
-      process.off("exit", cleanup);
-      cleanup();
+      process.off("SIGINT", release);
+      process.off("SIGTERM", release);
+      process.off("exit", release);
+      release();
     };
   },
 });
