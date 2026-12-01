@@ -66,6 +66,8 @@ export interface PersistedTask {
   result?: string;
   /** Inbox user message ID that began the latest task turn. */
   lastPromptMessageID?: string;
+  /** Directory whose plugin instance launched the task. */
+  directory?: string;
   progress?: TaskProgress;
   startedAt?: string;
   batchId?: string;
@@ -94,6 +96,12 @@ export interface BackgroundTask {
   result?: string;
   /** Inbox user message ID that began the latest task turn. */
   lastPromptMessageID?: string;
+  /**
+   * Directory whose plugin instance owns this task. One OpenCode process sets
+   * the plugin up once per directory it serves and delivers every session event
+   * to all of them, so this is what stops three instances announcing one turn.
+   */
+  directory?: string;
   /** Last time polling checked session history for a missed terminal event. */
   lastCompletionCheckAt?: number;
   error?: string;

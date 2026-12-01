@@ -71,12 +71,24 @@ function reconstructTask(sessionID: string, persisted: PersistedTask): Backgroun
     result: persisted.result,
     lastPromptMessageID: persisted.lastPromptMessageID,
     progress: persisted.progress,
+    directory: persisted.directory,
     batchId: persisted.batchId ?? "",
     resumeCount: persisted.resumeCount ?? 0,
     isForked: persisted.isForked ?? false,
     kind: persisted.kind ?? "autonomous",
     model: persisted.model,
   };
+}
+
+/**
+ * Compares two directory paths as the same place. Separators and case are not
+ * identity on Windows, and the host has been seen to report `E:\a\b` and
+ * `E:/a/b` for one directory.
+ */
+export function sameDirectory(a: string | undefined, b: string | undefined): boolean {
+  if (!a || !b) return false;
+  const normalise = (value: string) => value.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+  return normalise(a) === normalise(b);
 }
 
 /**
@@ -189,7 +201,69 @@ export class BackgroundManager {
    * Persists a task to disk storage.
    * Public for use by resume operations.
    */
+  /**
+   * The event path's lookup.
+   *
+   * A directory is served by exactly one instance, and the process delivers every
+   * session event to all of them, so an event is only acted on by the instance
+   * that owns the directory that launched the task. Without this check every
+   * instance that can read the shared task file announces the same finished turn,
+   * and the parent receives the notice two or three times within the same
+   * millisecond.
+   *
+   * A task whose owner cannot be established is not adopted: a missing notice can
+   * be recovered by `bgagent_list`, a duplicate cannot be taken back.
+   */
+  async resolveEventTask(sessionID: string): Promise<BackgroundTask | undefined> {
+    const inMemory = this.tasks.get(sessionID);
+    if (inMemory) return inMemory;
+
+    let persisted: PersistedTask | undefined;
+    try {
+      persisted = await getPersistedTask(sessionID);
+    } catch {
+      persisted = undefined;
+    }
+    if (!persisted) return undefined;
+
+    const task = reconstructTask(sessionID, persisted);
+    if (!(await this.ownsTask(task))) {
+      trace("task.foreign", {
+        task: sessionID.slice(0, 14),
+        recorded: task.directory,
+        mine: this.directory,
+      });
+      return undefined;
+    }
+
+    this.tasks.set(sessionID, task);
+    trace("task.reloaded.from.disk", traceTask(task));
+    return task;
+  }
+
+  /** Whether this instance is the one that should act on a task's events. */
+  private async ownsTask(task: BackgroundTask): Promise<boolean> {
+    if (task.directory) return sameDirectory(task.directory, this.directory);
+
+    // Records written before the directory was persisted: the parent session
+    // knows where it lives.
+    try {
+      const parent = await this.ctx.session.get({ sessionID: task.parentSessionID });
+      const directory = (parent as { directory?: string }).directory;
+      if (sameDirectory(directory, this.directory)) {
+        task.directory = directory;
+        return true;
+      }
+    } catch {
+      // A parent that cannot be read leaves the owner unknown.
+    }
+    return false;
+  }
+
   async persistTask(task: BackgroundTask): Promise<void> {
+    // A record written before the directory was persisted adopts the instance
+    // that first saves it, and that instance owns its events from then on.
+    task.directory = task.directory ?? this.directory;
     const persisted: PersistedTask = {
       description: task.description,
       agent: task.agent,
@@ -206,6 +280,7 @@ export class BackgroundManager {
       result: task.result,
       lastPromptMessageID: task.lastPromptMessageID,
       progress: task.progress,
+      directory: task.directory,
       startedAt: task.startedAt,
       batchId: task.batchId,
       model: task.model,
@@ -849,7 +924,7 @@ export class BackgroundManager {
     this.eventAbort = startEventSubscription(this.ctx, (event) =>
       handleEvent(event, {
         getTasksArray: () => this.getAllTasks(),
-        resolveTask: (sessionID) => this.getTaskWithFallback(sessionID),
+        resolveTask: (sessionID) => this.resolveEventTask(sessionID),
         dropTask: (sessionID) => this.dropTask(sessionID),
         dropTasksForParent: (parentSessionID) => this.dropTasksForParent(parentSessionID),
         notifyParentSession: (task) => this.notifyParentSession(task),

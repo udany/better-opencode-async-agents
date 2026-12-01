@@ -292,6 +292,7 @@ export async function launchTask(
     resumeCount: 0,
     isForked: input.fork ?? false,
     kind: input.interactive ? "interactive" : "autonomous",
+    directory: ctx.location.directory,
     model: launchModel,
     progress: {
       toolCalls: 0,

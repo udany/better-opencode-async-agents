@@ -120,6 +120,7 @@ describe("launchTask agent validation", () => {
 
   test("launches when the agent is available", async () => {
     const ctx = {
+      location: { directory: "E:\\repo" },
       agent: { list: async () => ({ data: [{ id: "athena" }] }) },
       session: {
         create: async () => ({ id: "ses_child" }),

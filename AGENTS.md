@@ -22,12 +22,17 @@ All documentation files are sourced from: `https://github.com/anomalyco/opencode
 
 ## Development Constraints
 
-### One instance per directory
-**Measured 2026-11-30**: a single OpenCode process held two plugin instances for the same directory — two status servers (ports 5165 and 5167), the same task in both managers — and every finished turn was announced once per instance, which the parent saw as two or three identical notices arriving seconds apart. The host can set a plugin up again without tearing the previous setup down.
+### One instance per directory, and only that instance announces
+**Measured 2026-11-30 and 2026-12-01**: one OpenCode process serves several directories and sets the plugin up once per directory, and it delivers **every** session event to **all** of those instances. A single turn was therefore announced three times within 1 ms — the parent holding sessions in `E:\Dev\udany-karaoke`, `C:\Users\UDany` and `E:\Obsidian\Pythia` gave three instances one event each, and each resolved the task from the shared task file and notified.
 
-`src/instance-registry.ts` keeps one instance per directory on `globalThis`, because a module-level variable is reset by exactly the event that creates the duplicate. A second `setup` for a directory stops the first instance's server and manager before taking over; the replaced instance's own disposal is a no-op afterwards.
+Two rules keep it to one notice:
 
-A duplicate that survives into an already-running process cannot be stopped by the new code — the stale instance was registered by the old code — so clearing it needs one process restart.
+- `src/instance-registry.ts` keeps one instance per directory on `globalThis`, because a module-level variable is reset by exactly the event that creates the duplicate. A second `setup` for a directory stops the first instance's server and manager before taking over.
+- A task records the `directory` that launched it, and an event is only acted on by the instance that owns that directory (`resolveEventTask`). A record without a directory is matched through its parent session's directory; when the owner cannot be established the event is ignored, because a missing notice is recoverable and a duplicate is not.
+
+Splitting the work this way matters: the first rule removes two instances for one directory, the second removes one instance speaking for another directory's task. Either alone leaves duplicates.
+
+A duplicate already alive when a new build loads was registered by the old code and cannot be stopped from inside; one process restart clears it.
 
 ### A rebuild can reload a running plugin
 **Measured 2026-11-28**: after `bun run build`, a running OpenCode 2 instance can dispose the plugin and set it up again in the same process — the trace showed `events.subscription.disposed`, `plugin.setup` and `manager.constructed` within 2 ms, no restart, same pid. The same build in a second instance produced no reload, so the trigger is not established; do not rely on either behaviour.
