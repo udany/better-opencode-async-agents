@@ -722,6 +722,44 @@ export class BackgroundManager {
   }
 
   /**
+   * Applies a new prefix and/or description to a task by renaming its session.
+   *
+   * The title is `prefix + description` and the record keeps the plain
+   * description, so a later retitle can still tell the two apart. Whichever part
+   * the caller omits is taken from what the session already has: a resume that
+   * only changes the description keeps the prefix the session was launched with.
+   */
+  async retitleTask(
+    task: BackgroundTask,
+    identity: { prefix?: string; description?: string }
+  ): Promise<void> {
+    const nextDescription = identity.description?.trim() || task.description;
+
+    let currentTitle = "";
+    try {
+      const session = await this.ctx.session.get({ sessionID: task.sessionID });
+      currentTitle = (session as { title?: string }).title ?? "";
+    } catch {
+      // A session that cannot be read still gets the caller's values.
+    }
+
+    // The stored description is the part after the prefix, so what the title
+    // carries before it is the prefix this session already has.
+    const currentPrefix = currentTitle.endsWith(task.description)
+      ? currentTitle.slice(0, currentTitle.length - task.description.length)
+      : "";
+    const nextPrefix = identity.prefix !== undefined ? identity.prefix : currentPrefix;
+    const title = `${nextPrefix}${nextDescription}`;
+
+    if (title === currentTitle && nextDescription === task.description) return;
+
+    await this.ctx.session.update({ sessionID: task.sessionID, title });
+    task.description = nextDescription;
+    await this.persistTask(task);
+    trace("task.retitled", { ...traceTask(task), title });
+  }
+
+  /**
    * Explicitly completes an interactive task (child calls bgagent_finish).
    * Optionally hands a summary message to the parent, then notifies it.
    */

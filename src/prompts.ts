@@ -23,11 +23,11 @@ Arguments:
 - resume: (Optional) Task ID to resume - if provided, enters resume mode. You can send follow-up prompts for continuous feedback.
 - fork: (Optional) If true, fork parent context to child session (child inherits conversation history of caller agent). MUST provide the expected response to it.
 - model: (Optional) Model override for the task session in "provider/model-id" form. Defaults to the current model of the parent conversation. In resume mode, pass it to switch the running task to a different provider/model.
-- prefix: (Optional) Session title prefix. When omitted the default ("Background: ") is used. Pass "" for no prefix, or any custom prefix you want.
+- prefix: (Optional) Session title prefix. At launch, omitting it means the default ("Background: "); in resume mode, omitting it keeps the prefix the session already has. Pass "" for no prefix.
 - interactive: (Optional) If true, the session is interactive: the user can see and message it directly. It is NOT auto-completed on idle; it completes only when the agent calls bgagent_finish.
-- description: Short task description (shown in status)
+- description: Short task description (shown in status). In resume mode it retitles the session, so the name describes the work it is doing now.
 - prompt: Full detailed prompt for the agent (or follow-up message in resume mode)
-- agent: Agent type to use (any registered agent)
+- agent: Agent type to use (any registered agent). Ignored in resume mode: a session keeps the agent it was launched with.
 
 IMPORTANT: You'll be informed when each task is complete. DO NOT assume all tasks were done, check again if all agents you need are complete.
 
@@ -257,7 +257,8 @@ export const ERROR_MESSAGES = {
 // =============================================================================
 
 export const WARNING_MESSAGES = {
-  resumeModeIgnoresParams: "Note: agent and description are ignored in resume mode.",
+  resumeModeIgnoresAgent:
+    "Note: agent is ignored in resume mode; the session keeps the agent it was launched with.",
 };
 
 // =============================================================================

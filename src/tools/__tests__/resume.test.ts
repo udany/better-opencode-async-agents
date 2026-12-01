@@ -128,4 +128,48 @@ describe("resume helpers", () => {
     expect(result.success).toBe(false);
     expect(task.status).toBe("error");
   });
+
+  test("a prefix and description retitle the resumed session", async () => {
+    const task = createMockTask({ status: "completed" });
+    const retitleTask = mock(async () => {});
+    const { manager } = createMockResumeManager(task);
+    manager.retitleTask = retitleTask;
+
+    const result = await executeResume(manager, task, "next piece of work", {}, undefined, {
+      prefix: "❤️‍🔥🧪",
+      description: "second task on this session",
+    });
+
+    expect(result.success).toBe(true);
+    expect(retitleTask).toHaveBeenCalledWith(task, {
+      prefix: "❤️‍🔥🧪",
+      description: "second task on this session",
+    });
+  });
+
+  test("a resume with neither prefix nor description leaves the title alone", async () => {
+    const task = createMockTask({ status: "completed" });
+    const retitleTask = mock(async () => {});
+    const { manager } = createMockResumeManager(task);
+    manager.retitleTask = retitleTask;
+
+    await executeResume(manager, task, "carry on", {});
+
+    expect(retitleTask).toHaveBeenCalledTimes(0);
+  });
+
+  test("a retitle failure does not stop the turn", async () => {
+    const task = createMockTask({ status: "completed" });
+    const { manager, sendResumePromptAsync } = createMockResumeManager(task);
+    manager.retitleTask = mock(async () => {
+      throw new Error("rename refused");
+    });
+
+    const result = await executeResume(manager, task, "carry on", {}, undefined, {
+      description: "renamed",
+    });
+
+    expect(result.success).toBe(true);
+    expect(sendResumePromptAsync).toHaveBeenCalledTimes(1);
+  });
 });

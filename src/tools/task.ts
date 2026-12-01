@@ -105,6 +105,7 @@ async function handleResumeMode(
   args: {
     resume?: string;
     model?: string;
+    prefix?: string;
     description?: string;
     prompt: string;
     agent?: string;
@@ -131,10 +132,12 @@ async function handleResumeMode(
     }
   }
 
-  // Warn if extra params are provided (but proceed with resume)
+  // Only the agent is ignored: a session cannot change the agent it runs as, but
+  // the prefix and description now retitle it, so a resumed task stops carrying
+  // the name of work it finished.
   const warnings: string[] = [];
-  if (args.agent?.trim() || args.description?.trim()) {
-    warnings.push(WARNING_MESSAGES.resumeModeIgnoresParams);
+  if (args.agent?.trim()) {
+    warnings.push(WARNING_MESSAGES.resumeModeIgnoresAgent);
   }
 
   // Validate the task can be resumed (async - checks disk if not in memory)
@@ -144,7 +147,10 @@ async function handleResumeMode(
   }
 
   // Execute the resume
-  const result = await executeResume(manager, validation.task, trimmedPrompt, toolContext, model);
+  const result = await executeResume(manager, validation.task, trimmedPrompt, toolContext, model, {
+    prefix: args.prefix,
+    description: args.description,
+  });
 
   if (!result.success) {
     return result.error;

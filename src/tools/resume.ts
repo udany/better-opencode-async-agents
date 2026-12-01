@@ -13,6 +13,14 @@ export interface ResumeManager {
   getTaskWithFallback(id: string): Promise<BackgroundTask | undefined>;
   persistTask(task: BackgroundTask): Promise<void>;
   checkSessionExists(sessionID: string): Promise<boolean>;
+  /**
+   * Applies a new title to a resumed task. Optional so a caller that only reads
+   * a task is not forced to implement renaming.
+   */
+  retitleTask?(
+    task: BackgroundTask,
+    identity: { prefix?: string; description?: string }
+  ): Promise<void>;
   sendResumePromptAsync(
     task: BackgroundTask,
     message: string,
@@ -85,7 +93,8 @@ export async function executeResume(
   prompt: string,
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   toolContext: any,
-  model?: ModelRef
+  model?: ModelRef,
+  identity?: { prefix?: string; description?: string }
 ): Promise<{ success: true; message: string } | { success: false; error: string }> {
   const wasRunning = task.status === "running";
 
@@ -110,6 +119,19 @@ export async function executeResume(
   // Switching the model rides on the follow-up prompt (OpenCode has no
   // session-level model update): record it so the orchestrator sees the change.
   if (model) task.model = model;
+
+  // A resumed session keeps working under the name it was born with unless the
+  // caller says otherwise, and a title that names a finished task makes the task
+  // list lie. Renaming is cosmetic: a failure here must not stop the turn.
+  if (identity && (identity.prefix !== undefined || identity.description !== undefined)) {
+    try {
+      await manager.retitleTask?.(task, identity);
+    } catch (error) {
+      console.log(
+        `[bgagent] resume of ${task.sessionID} could not retitle: ${error instanceof Error ? error.message : String(error)}`
+      );
+    }
+  }
 
   try {
     await manager.sendResumePromptAsync(task, prompt, toolContext, model);
