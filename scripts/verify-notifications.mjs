@@ -17,6 +17,7 @@
 //   steer  a message to a finished task starts a new turn
 //   reload a rebuild replaces the plugin mid-run; a child that was already
 //          running must still report when it finishes (this case rebuilds dist)
+//   rename a resume that carries a description and prefix retitles the session
 //
 // The agent files and the task records land in `.temp/lab`, which is ignored by
 // git; the run leaves `trace.jsonl` there so a failure can be read after the
@@ -39,7 +40,7 @@ const PORT = Number(process.env.LAB_PORT ?? 4778);
 const args = process.argv.slice(2);
 const keep = args.includes("--keep");
 const requested = args.filter((a) => !a.startsWith("--"));
-const cases = requested.length > 0 ? requested : ["smoke", "wipe", "steer", "reload"];
+const cases = requested.length > 0 ? requested : ["smoke", "wipe", "steer", "reload", "rename"];
 
 // ---------------------------------------------------------------------------
 // Lab setup
@@ -54,7 +55,7 @@ model: ${MODEL}
 You are a test driver for a background-agent plugin. Do exactly what the message says with the smallest possible turn.
 
 - If the message starts with \`LAUNCH\`, call \`bgagent_task\` once with the arguments given, then reply with the single word \`LAUNCHED\`.
-- If the message starts with \`RESUME\`, call \`bgagent_task\` once with \`resume\` set to the id given and the message as \`prompt\`, then reply \`RESUMED\`.
+- If the message starts with \`RESUME\`, call \`bgagent_task\` once with \`resume\` set to the id given and \`prompt\` set to the text after \`prompt=\`. When the message also carries \`description=\` or \`prefix=\`, pass those too, exactly as written. Then reply \`RESUMED\`.
 - If the message starts with \`STEER\`, call \`bgagent_steer\` once, then reply \`STEERED\`.
 - Otherwise reply with the single word \`OK\`.
 
@@ -375,6 +376,36 @@ async function caseReload() {
 	await expectNotice(parent, "reload: notice after the rebuild", before);
 }
 
+async function caseRename() {
+	log("case rename: a resume that names new work retitles the session");
+	const tag = Date.now().toString(36).slice(-5);
+	const parent = await newParent("rename");
+	const launched = await launch(parent, { description: `R${tag}`, prompt: "Reply PONG" });
+	if (!launched) {
+		record(false, "rename: task recorded");
+		return;
+	}
+	const [child] = launched;
+	await waitIdleAfter(child, 0, "child idle before rename");
+
+	const mark = await count(parent);
+	await client.session.prompt({
+		sessionID: parent,
+		text: `RESUME ${child} description=N${tag} prefix=🎤 prompt=Reply PONG`,
+	});
+	await waitIdleAfter(parent, mark, "rename turn");
+
+	const renamed = await waitFor(() => tasks()[child]?.description === `N${tag}`, {
+		label: "task description updated",
+		timeout: 20_000,
+	});
+	record(Boolean(renamed), "rename: the task record carries the new description", `description=${tasks()[child]?.description}`);
+
+	const session = await client.session.get({ sessionID: child });
+	const title = session?.title ?? "";
+	record(title === `🎤N${tag}`, "rename: the session title is prefix + new description", `title=${title}`);
+}
+
 // ---------------------------------------------------------------------------
 // Run
 
@@ -394,6 +425,7 @@ try {
 		else if (name === "wipe") await caseWipe();
 		else if (name === "steer") await caseSteer();
 		else if (name === "reload") await caseReload();
+		else if (name === "rename") await caseRename();
 		else throw new Error(`unknown case ${name}`);
 	}
 } finally {
